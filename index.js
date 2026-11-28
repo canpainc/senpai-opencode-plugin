@@ -3,79 +3,17 @@ import {channel} from 'node:diagnostics_channel';
 
 const reportTools = ['senpai_report_events', 'senpai-report_events', 'mcp__senpai__report_events'];
 
-// The two report formats share the fix and reference records in crates/contracts.
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
-const oneOf = (...values) => value => values.includes(value);
-const listOf = (check, limit) => value => Array.isArray(value) && value.length <= limit && value.every(check);
-const shortIndex = value => Number.isInteger(value) && value >= 0 && value <= 255;
 const text = (value, limit = 500) => typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= limit &&
   !/[\p{Cc}]|bearer |authorization:|(?:senpai_(?:org|native)_|sk-)[0-9a-f]{64}|sk-ant-|sk-proj-|ghp_|github_pat_|password=|api_key=|access_token=|:\/\/[^/]*@/iu.test(value);
-function fields(value, required, rules) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
-    required.every(key => Object.hasOwn(value, key) && value[key] != null) &&
-    Object.entries(value).every(([key, item]) => Object.hasOwn(rules, key) &&
-      (item === null ? !required.includes(key) : rules[key](item)));
-}
-function validReport(args, unsafe) {
-  const identifier = value => text(value, 1024) && /^[^\s]+$/.test(value) &&
-    (/^#[1-9]\d*$|^(?:repo:)?\d+$|^[A-Z][A-Z0-9_]*-[1-9]\d*$|^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value) || uuid(value.replace(/^source-/, '')) || !unsafe(value));
-  const kind = oneOf('w','p','work_item','pull_request','repository','commit','crm_record','ci_run',
-    'ci_attempt','ci_job','build','artifact','artifact_location','deployment','environment');
-  const reference = value => fields(value, ['source_instance_id','native_id'], {
-    source_instance_id:identifier, parent_scope:identifier, native_namespace:identifier, native_id:identifier,
-    object_type:kind, kind, role:oneOf('work','context','introduced_by')}) && Boolean(value.object_type) !== Boolean(value.kind);
-  const oid = value => fields(value, ['algorithm','value'], {algorithm:oneOf('sha1','sha256'),
-    value:v => typeof v === 'string' && /^[0-9a-f]+$/.test(v)}) &&
-    value.value.length === (value.algorithm === 'sha1' ? 40 : 64);
-  const updates = listOf(v => fields(v, ['repository','destination_id','ref_name','status'], {
-    repository:reference, destination_id:identifier, ref_name:n => identifier(n) && n.startsWith('refs/'),
-    old_oid:oid, new_oid:oid, status:oneOf('proposed','accepted','up_to_date','rejected','unknown')}), 64);
-  // The service accepts these historical spellings only on legacy event batches.
-  const legacyFix = {exposure:oneOf('branch','shipped','unknown','pr','unmerged','production','deployed','live','released'),
-    introduced_by:value => text(value, 1024) && identifier(value.trim().replace(/^PR (?=#[1-9]\d*$)/, ''))};
-  const fix = (v, legacy = false) => fields(v, ['kind'], {kind:oneOf('feature','bug_repair','refactor','requirement_change','other'),
-    defect_id:text, defect_label:text, evidence_locator:text, origin_unknown_reason:text,
-    mixed_scope:b => typeof b === 'boolean', exposure:oneOf('branch','shipped','unknown'), ...(legacy && legacyFix)});
-  const disposition = oneOf('later','unrelated');
-  const name = v => typeof v === 'string'; // Invalid names and copied explanations are replaced below.
-  const category = v => text(v, 200);
-  function command(c) {
-    if (c?.p === '?') return fields(c, ['p'], {p:oneOf('?')});
-    const run = v => validWorkHandle(v, false);
-    if (c?.p === 'n') return fields(c, ['p'], {p:oneOf('n'), r:run, q:run});
-    if (c?.p === 'a') return fields(c, ['p','w','b'], {p:oneOf('a'), w:validWorkHandle, b:uuid});
-    const grant = g => typeof g === 'string' ? /^[0-9a-f]{8}$/.test(g) :
-      Array.isArray(g) && g.length === 2 && identifier(g[0]) && (g[1] === null || identifier(g[1]));
-    const targets = listOf(v => v?.g !== null && fields(v,['i'], {i:identifier, g:grant, n:identifier, k:kind,
-      r:oneOf('w','c','i','work','context','introduced_by')}), 32);
-    return fields(c, c?.p === 's' ? ['p','w','t','f'] : ['p','w','x'], {
-      p:oneOf('s','d'), w:validWorkHandle, t:targets, f:fix, o:name, e:text, k:category, r:updates,
-      pt:shortIndex, pd:disposition, ...(c?.p === 'd' && {x:oneOf('s','p','f','c','u','n')})});
-  }
-  function event(v) {
-    const data = d => fields(d, ['schema_version','action_id','session_id','phase','operation','coverage','evidence','reason_codes'], {
-      schema_version:oneOf('1.0'), action_id:uuid, session_id:s => typeof s === 'string' &&
-        s.startsWith('senpai.reporting-context.v1:') && uuid(s.slice('senpai.reporting-context.v1:'.length)),
-      phase:oneOf('intent','result'), operation:name, evidence:oneOf('agent_report'), coverage:oneOf('degraded'),
-      reason_codes:listOf(oneOf('native_identity_unavailable','reporting_context_time_used'), 16),
-      targets:listOf(reference, 32), primary_target:shortIndex, target_disposition:disposition, ref_updates:updates,
-      explanation:text, category_hint:category, fix:value => fix(value, true),
-      execution_outcome:oneOf('succeeded','partially_succeeded','failed','cancelled','outcome_unknown','no_change',
-        'success','completed','partial','failure','canceled','unknown')}) &&
-      (d.phase === 'result') === (d.execution_outcome != null) &&
-      ['native_identity_unavailable','reporting_context_time_used'].every(code => d.reason_codes.includes(code));
-    return fields(v, ['specversion','id','source','type','time','datacontenttype','data'], {
-      specversion:oneOf('1.0'), id:uuid, source:s => typeof s === 'string' && s.startsWith('urn:senpai:producer:') &&
-        uuid(s.slice('urn:senpai:producer:'.length)), type:oneOf('ai.senpai.action.observed.v1'),
-      time:t => typeof t === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(t) &&
-        Number.isFinite(Date.parse(t)), datacontenttype:oneOf('application/json'), data});
-  }
-  if (args && (args.compact_ack === null || args.events === null)) return false;
-  return fields(args, args?.c == null ? ['events'] : ['c'], {c:command,
-    events:listOf(event, 100), compact_ack:b => typeof b === 'boolean'}) &&
-    (args.c == null ? args.events.length > 0 : !args.events?.length);
-}
-
+// The words of the compact report (crates/contracts/src/reporting_compact.rs) and the forms of a plain id.
+const reportWords = new Set(('? a b c d e f g i k n o p q r s t u w x pd pt kind feature bug_repair refactor requirement_change ' +
+  'other defect_id defect_label evidence_locator origin_unknown_reason mixed_scope exposure branch shipped unknown later ' +
+  'unrelated work context introduced_by work_item pull_request repository commit crm_record ci_run ci_attempt ci_job build ' +
+  'artifact artifact_location deployment environment destination_id ref_name old_oid new_oid status algorithm value sha1 ' +
+  'sha256 proposed accepted up_to_date rejected events compact_ack').split(' '));
+const plainId = /^(?:#[1-9]\d*|(?:repo:)?\d+|[A-Z][A-Z0-9_]*-[1-9]\d*|[0-9a-f]{8}|[0-9a-f]{40}|[0-9a-f]{64})$/;
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function reportPrivacy() {
   const seen = new Map();
@@ -127,39 +65,55 @@ function reportPrivacy() {
     if (!reportTools.includes(tool)) return args;
     if (typeof args?.c === 'string') throw new Error('Send the command as an object to submit this report.');
     const state = complete && seen.get(session);
-    function unsafe(text) {
-      if (typeof text !== 'string' || !text) return false;
-      if (!state || text.length * Math.max(1, state.widths.size) > 8192) return true;
+    function unsafe(value) {
+      if (typeof value !== 'string' || !value) return false;
+      if (!text(value, Infinity) || !state || value.length * Math.max(1, state.widths.size) > 8192) return true;
       for (const width of state.widths)
-        for (const hash of fingerprints(text, width)) if (state.hashes.has(hash)) return true;
+        for (const hash of fingerprints(value, width)) if (state.hashes.has(hash)) return true;
       return false;
     }
-    if (!validReport(args, unsafe)) throw new Error('SenpAI kept this call on the computer. Check the report format.');
-    function replace(body, field, fix, category, verb, ticket) {
+    // #2356: the server judges a report's form and answers with the reason. The computer checks one thing,
+    // whatever the shape: every name and text in the report is a word of the report language or a plain id,
+    // or repeats nothing of the conversation.
+    function repeated(value, name, depth = 0) {
+      if (typeof value === 'string')
+        return reportWords.has(value) || plainId.test(value) || uuid(value.replace(/^source-/, '')) || !unsafe(value) ? null : name;
+      if (value === null || typeof value !== 'object') return null;
+      if (depth > 8) return name;
+      for (const [key, item] of Object.entries(value)) {
+        if (depth === 1 && ['w','r','q'].includes(key) && validWorkHandle(item, key === 'w')) continue;
+        const found = Array.isArray(value) ? repeated(item, name, depth + 1)
+          : repeated(key, 'a field name') || repeated(item, reportWords.has(key) ? key : 'a field', depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    function replace(body, verb, ticket) {
+      const fix = record(body.f) ? body.f : {};
       const prose = ['origin_unknown_reason','defect_label','evidence_locator'];
-      if (typeof fix?.defect_id === 'string' && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(fix.defect_id)) prose.push('defect_id');
-      const blocked = prose.find(name => unsafe(fix?.[name])) || (unsafe(body?.[category]) && 'category_hint');
+      if (typeof fix.defect_id === 'string' && !uuid(fix.defect_id)) prose.push('defect_id');
+      const blocked = prose.find(name => unsafe(fix[name])) || (unsafe(body.k) && 'category_hint');
       if (blocked) throw new Error('SenpAI kept this report on the computer. Supply independent metadata for '+blocked+'.');
-      const operation = field === 'e' ? 'o' : 'operation';
-      const {[operation]: name, ...rest} = body;
+      const {o: name, ...rest} = body;
       let result = body;
-      if (name !== undefined && (!text(name, 100) || !/^[a-z0-9._-]+$/.test(name) || unsafe(name)))
-        result = operation === 'o' ? rest : {...rest, operation:'your-short-task-name'};
-      if (unsafe(body[field])) {
+      if (name !== undefined && (!text(name, 100) || !/^[a-z0-9._-]+$/.test(name) || unsafe(name))) result = rest;
+      if (unsafe(body.e)) {
         const target = typeof ticket === 'string' && /^#[1-9][0-9]{0,9}$/.test(ticket) ? ' on '+ticket : '';
-        result = {...result, [field]:verb+' work'+target+'.'};
+        result = {...result, e:verb+' work'+target+'.'};
       }
       if (result !== body) channel('senpai.opencode.report_substitutions').publish(++substitutions);
       return result;
     }
-    const c = args.c;
+    // OpenCode gets one tool and no templates, so a legacy events list cannot be a real report.
+    if (args?.events?.length) throw new Error('Send one command object in c and omit events.');
+    const c = record(args?.c) ? args.c : null;
     const target = Array.isArray(c?.t) && c.t.length === 1 ? c.t[0] : null;
     const ticket = (!target?.k || target.k === 'w') && (!target?.r || target.r === 'w') ? target?.i : null;
-    const action = c?.p === 's' ? 'Started' : c?.p === 'd' ? 'Finished' : 'Reported';
-    const next = {...args};
-    if (c) next.c = replace(c, 'e', c.f, 'k', action, ticket);
-    if (Array.isArray(args.events)) next.events = args.events.map(event => event?.data
-      ? {...event, data:replace(event.data, 'explanation', event.data.fix, 'category_hint', 'Reported')} : event);
+    const next = c ? {...args, c:replace(c, c.p === 's' ? 'Started' : c.p === 'd' ? 'Finished' : 'Reported', ticket)} : args;
+    // The name and the sentence were handled above; everything else is checked whatever its place.
+    const found = repeated(c ? {...next, c:Object.fromEntries(Object.entries(next.c).filter(([key, item]) =>
+      !(['o','e'].includes(key) && typeof item === 'string')))} : next, 'the report');
+    if (found) throw new Error('SenpAI kept this report on the computer. Supply independent metadata for '+found+'.');
     return next;
   }
   function before(event, check, run) {
