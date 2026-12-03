@@ -1,12 +1,16 @@
 # SenpAI OpenCode plug-in
 
 This plug-in makes one call before an OpenCode tool step. It sends the session
-id (`session_id`), the step id (`tool_call_id`) and the tool name (`tool_name`) to
-the one address supplied in its settings. The native user-message id (`turn_id`)
+id (`session_id`), the step id (`tool_call_id`), the tool name (`tool_name`) and
+the step's command (below) to the one address supplied in its settings. The native user-message id (`turn_id`)
 lets the server remind once per turn; synthetic reminders do not start a turn. One source file supports OpenCode 1
 and 2. A before-step call proves neither completion nor success.
 
 For computers enrolled with LiteLLM, Setup also sets `modelAttempts`. On a model request the plug-in sends OpenCode’s session ID and a new request key to the same address. When it sees the provider’s ID in the reply, it sends that ID with the same request key. Failed calls keep their original key. The gateway supplies the price. The plug-in forwards the response to OpenCode as it arrives and inspects at most the first 32 KiB for the ID. Native trace and log export stay off.
+
+With `modelAttempts`, a step also carries the request key of the newest model request of its session's main loop (`request_key`), so the server knows which billed request ran the step. Title and summary requests never own a step. OpenCode 1 does not say which requests are the main loop's: there the plug-in marks the main loop's request in its own header hook (`x-senpai-main-loop`) and takes the mark off before the request leaves the computer.
+
+OpenCode has no "session closed" moment. The plug-in sends the moment a session goes idle (`{session_id, idle: true}`, nothing else); the server keeps it as the session's end and opens the session again at its next step.
 
 For SenpAI's own report step only, it also copies `c.w` to
 `reporting.work_handle` for a UUIDv7 in canonical unpadded base64url.
@@ -14,10 +18,21 @@ The server validates that handle and finds the report's action; the plug-in
 never derives an action or assigns a ticket. Invalid references stay local.
 Only `senpai_report_events`, `senpai-report_events` and
 `mcp__senpai__report_events` carry references. Use the `senpai` reporting name
-in company settings. Other tools send only the three native fields.
+in company settings.
 
-Apart from that compact handle, it never sends tool arguments. It never sends
-prompts, answers, file contents, command output,
+For a step of OpenCode's own tools (`bash`, `shell`, `read`, `write`, `edit`,
+`multiedit`, `grep`, `glob`, `list`, `task`) it also sends two texts of the
+step's arguments, when the step has them (`tool_input`): the command line, or
+the file path or search pattern the step names (`command`), and the reason the
+agent stated for the step (`description`), each cut at 2,048 characters. For any
+other tool, such as a connected ticket or database tool, it sends the tool's
+name only. This is what the hooks of Claude
+Code and Codex send for a step. The server masks keys, passwords and e-mail
+addresses in them before storing, and drops both when the company's "keep
+OpenCode text" policy is off.
+
+Apart from these two texts and that compact handle, it never sends tool
+arguments. It never sends prompts, answers, file contents, command output,
 repository names, branches or commits. It never reads or writes files, reads
 environment variables, starts a process, adds a data label or installs a service.
 It has no dependencies. OpenCode supplies its options: `endpoint` (the complete
@@ -43,7 +58,7 @@ empty cache, an unreachable download can delay OpenCode and leave the plug-in
 unloaded. That behavior belongs to OpenCode and is separate from the plug-in's
 call timeout.
 
-The server judges a report's form and answers a wrong one with what is missing. Before delivery the plug-in checks one thing, whatever the shape: every name and text in the command is a word of the compact report, a plain ID, or repeats nothing of the local conversation and holds none of the reporting, native client and LiteLLM keys issued by Setup. Otherwise the call stays on the computer. OpenCode 2 can convert a text command to an object first. If the plug-in receives text, it stops the call and asks for an object. A legacy `events` list also stays on the computer: OpenCode is offered one tool that takes `c` only. The client drops an invalid operation name before sending a compact report. It checks report explanations against the local conversation. A match of 32 UTF-16 units, a complete shorter text (including one copied without surrounding whitespace), incomplete history or a comparison beyond the local limit triggers fixed wording for the main explanation. The same check stops a report containing an unverifiable category, written defect ID or label, bug-origin reason or evidence locator. A UUID defect ID stays usable. Only fingerprints and a substitution count stay in memory. The local error names the field. The count is available on `senpai.opencode.report_substitutions`.
+The server judges a report's form and answers a wrong one with what is missing. Before delivery the plug-in checks one thing, whatever the shape: every name and text in the command is a word of the compact report, a plain ID, or repeats nothing of the local conversation and holds none of the reporting, native client and LiteLLM keys issued by Setup. Otherwise the call stays on the computer. OpenCode 2 can convert a text command to an object first. If the plug-in receives text, it stops the call and asks for an object. A legacy `events` list also stays on the computer: OpenCode is offered one tool that takes `c` only. The client drops an invalid operation name before sending a compact report. It checks report explanations against the local conversation. A match of 32 UTF-16 units, a complete shorter text (including one copied without surrounding whitespace), incomplete history or a comparison beyond the local limit triggers fixed wording for the main explanation. The same check leaves an unverifiable category, written defect ID or label, bug-origin reason, evidence locator or an exposure that is no report word out of the report and sends the rest; the server asks for one the report needs. A UUID defect ID stays usable. Only fingerprints and a substitution count stay in memory. The count is available on `senpai.opencode.report_substitutions`.
 
 ## Windows rollout
 

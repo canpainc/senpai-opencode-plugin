@@ -2,6 +2,11 @@ import {createHash, randomUUID} from 'node:crypto';
 import {channel} from 'node:diagnostics_channel';
 
 const reportTools = ['senpai_report_events', 'senpai-report_events', 'mcp__senpai__report_events'];
+// OpenCode's own tools and the one argument that says what the step did (#3434); `task` has only its stated reason.
+// A step's file is named `path` since OpenCode 1.19 and `filePath` before it.
+const file = ['path', 'filePath'];
+const ownToolText = new Map([['bash', ['command']], ['shell', ['command']], ['read', file], ['write', file],
+  ['edit', file], ['multiedit', file], ['grep', ['pattern']], ['glob', ['pattern']], ['list', ['path']], ['task', []]]);
 
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
 const text = (value, limit = 500) => typeof value === 'string' && value.length > 0 && Buffer.byteLength(value) <= limit &&
@@ -12,7 +17,7 @@ const reportWords = new Set(('? a b c d e f g i k n o p q r s t u w x pd pt kind
   'unrelated work context introduced_by work_item pull_request repository commit crm_record ci_run ci_attempt ci_job build ' +
   'artifact artifact_location deployment environment destination_id ref_name old_oid new_oid status algorithm value sha1 ' +
   'sha256 proposed accepted up_to_date rejected events compact_ack').split(' '));
-const plainId = /^(?:#[1-9]\d*|(?:repo:)?\d+|[A-Z][A-Z0-9_]*-[1-9]\d*|[0-9a-f]{8}|[0-9a-f]{40}|[0-9a-f]{64})$/;
+const plainId = /^(?:#[1-9]\d*|(?:repo:)?\d+|#?[A-Z][A-Z0-9_]*-[1-9]\d*|[0-9a-f]{8}|[0-9a-f]{40}|[0-9a-f]{64})$/;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function reportPrivacy() {
@@ -92,11 +97,16 @@ function reportPrivacy() {
       const fix = record(body.f) ? body.f : {};
       const prose = ['origin_unknown_reason','defect_label','evidence_locator'];
       if (typeof fix.defect_id === 'string' && !uuid(fix.defect_id)) prose.push('defect_id');
-      const blocked = prose.find(name => unsafe(fix[name])) || (unsafe(body.k) && 'category_hint');
-      if (blocked) throw new Error('SenpAI kept this report on the computer. Supply independent metadata for '+blocked+'.');
       const {o: name, ...rest} = body;
       let result = body;
       if (name !== undefined && (!text(name, 100) || !/^[a-z0-9._-]+$/.test(name) || unsafe(name))) result = rest;
+      // #3309: a note it cannot clear, or an exposure that is no report word, is left out like the name;
+      // the server asks for it if the report needs it.
+      // A live model also wrote these notes beside f (30 Nov): they are left out there the same way.
+      const left = from => key => (prose.includes(key) || (key === 'exposure' && !reportWords.has(from[key]))) && unsafe(from[key]);
+      if (Object.keys(fix).some(left(fix))) result = {...result, f:Object.fromEntries(Object.entries(fix).filter(([key]) => !left(fix)(key)))};
+      if (Object.keys(result).some(left(body))) result = Object.fromEntries(Object.entries(result).filter(([key]) => !left(body)(key)));
+      if (unsafe(body.k)) result = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'k'));
       if (unsafe(body.e)) {
         const target = typeof ticket === 'string' && /^#[1-9][0-9]{0,9}$/.test(ticket) ? ' on '+ticket : '';
         result = {...result, e:verb+' work'+target+'.'};
@@ -143,13 +153,22 @@ function validWorkHandle(value, work = true) {
     (work ? (bytes[6] >> 4) === 7 && (bytes[8] & 0xc0) === 0x80 : bytes.some(byte => byte !== 0));
 }
 
-function send(options, session, step, tool, args, deliver, turn) {
+function send(options, session, step, tool, args, deliver, turn, request) {
   if ([session, step, tool].some(value => typeof value !== 'string' || !value)) return;
   const body = {session_id: session, tool_call_id: step, tool_name: tool};
   if (typeof turn === 'string' && turn) body.turn_id = turn;
+  if (request) body.request_key = request;
   const handle = args?.c?.w;
   if (reportTools.includes(tool) && validWorkHandle(handle))
     body.reporting = {work_handle: handle};
+  // #3434: the step's command line (or the file or pattern it names) and its stated reason, as the hooks of
+  // Claude Code and Codex send them; nothing else of the arguments. Only for OpenCode's own tools: a connected
+  // tool's arguments are content (a ticket's text, a query). The server masks keys before storing.
+  // Cut on a whole character: half of one makes the server refuse the whole step.
+  const cut = value => typeof value === 'string' && value ? value.slice(0, 2048).replace(/[\ud800-\udbff]$/, '') : undefined;
+  const command = ownToolText.get(tool)?.map(name => cut(args?.[name])).find(Boolean);
+  const description = ownToolText.has(tool) ? cut(args?.description) : undefined;
+  if (command || description) body.tool_input = {command, description};
   post(options, body, answer => {
     const hook = answer?.hookSpecificOutput;
     // R24: docs/attribution-rules.md#r24--missing-report-spans
@@ -235,6 +254,9 @@ export default {
     const deliver = (session, text) => context.client.session.prompt({path: {id: session},
       body: {noReply: true, parts: [{type: 'text', text, synthetic: true}]}});
     const wrapped = new WeakSet();
+    // #3434: OpenCode 1 does not say which request is the main loop's. The plug-in marks it in its own
+    // header hook and takes the mark off again here, before the request leaves the computer.
+    const primary = new Map(), mark = 'x-senpai-main-loop';
     return {
       ...(options?.modelAttempts === true && {config: async config => {
         for (const provider of Object.values(config.provider ?? {})) {
@@ -245,20 +267,32 @@ export default {
             let attempt;
             try {
               const headers = new Headers(init?.headers ?? input?.headers);
-              attempt = startAttempt(options, headers.get('x-opencode-session-id') ?? headers.get('x-session-id'),
-                input?.url ?? input, init?.method ?? input?.method);
+              const session = headers.get('x-opencode-session-id') ?? headers.get('x-session-id');
+              attempt = startAttempt(options, session, input?.url ?? input, init?.method ?? input?.method);
+              if (init?.headers && headers.has(mark)) {
+                headers.delete(mark);
+                init = {...init, headers};
+                if (attempt) primary.set(session, attempt.request_key);
+              }
             } catch {}
             const response = await delegate(input, init);
             return observeResponse(options, attempt, response);
           };
           wrapped.add(settings.fetch);
         }
+      }, 'chat.headers': async (input, output) => {
+        // Titles, summaries and compaction share the session and run beside its main loop: they never own a step.
+        if (wrapped.has(input.provider?.options?.fetch) && !['title','summary','compaction'].includes(input.agent))
+          output.headers[mark] = '1';
       }}),
       event: async ({event}) => {
         const {info, part} = event.properties ?? {};
         if (event.type === 'session.created' && !info?.parentID) privacy.begin(info?.id, info?.id);
         if (event.type === 'message.part.updated' && part?.type === 'reasoning') privacy.remember(part.sessionID, [undefined]);
         if (event.type === 'session.error') privacy.remember(event.properties.sessionID, [undefined]);
+        // #3434: the same idle moment as OpenCode 2's hook below.
+        if (event.type === 'session.idle' && typeof event.properties?.sessionID === 'string' && event.properties.sessionID)
+          post(options, {session_id: event.properties.sessionID, idle: true});
       },
       'experimental.text.complete': async (input, output) => privacy.remember(input.sessionID, [output.text]),
       'chat.message': async (input, output) => {
@@ -279,7 +313,8 @@ export default {
       }, complete => {
         const args = privacy.protect(input.sessionID, input.tool, output?.args, complete);
         if (args !== output?.args) Object.assign(output.args, args);
-        send(options, input.sessionID, input.callID, input.tool, args, deliver, turns.get(input.sessionID));
+        send(options, input.sessionID, input.callID, input.tool, args, deliver, turns.get(input.sessionID),
+          primary.get(input.sessionID));
       }),
     };
   },
@@ -303,16 +338,26 @@ export default {
       }
       privacy.remember(sessionID, [event.prompt?.text]);
     });
+    const primary = new Map();
     if (context.options?.modelAttempts === true) {
       const attempts = new WeakMap();
       await context.session.hook('http.request', event => {
         const attempt = startAttempt(context.options, event.sessionID, event.request.url, event.request.method);
         if (attempt) attempts.set(event.request, attempt);
+        // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
+        // A session's main loop sends one request at a time and runs its steps from the newest answer.
+        // Titles and summaries share the session and run beside it: they never own a step.
+        if (attempt && event.kind === 'primary') primary.set(event.sessionID, attempt.request_key);
       });
       await context.session.hook('http.response', event => {
         event.response = observeResponse(context.options, attempts.get(event.request), event.response);
       });
     }
+    // #3434: OpenCode has no "session closed". The moment a session goes idle is sent as its end;
+    // the server opens the session again at its next step.
+    await context.session?.hook?.('experimental.idle', event => {
+      if (typeof event?.sessionID === 'string' && event.sessionID) post(context.options, {session_id: event.sessionID, idle: true});
+    });
     const deliver = (sessionID, text) => context.session.synthetic({sessionID, text,
       description: 'SenpAI reporting reminder', resume: false});
     await context.tool.hook('execute.before', event => privacy.before(event,
@@ -320,7 +365,8 @@ export default {
         // OpenCode 2 freezes nested MCP arguments and accepts a replacement input.
         const args = privacy.protect(event.sessionID, event.tool, event.input, complete);
         if (args !== event.input) event.input = args;
-        send(context.options, event.sessionID, event.id, event.tool, args, deliver, turns.get(event.sessionID));
+        send(context.options, event.sessionID, event.id, event.tool, args, deliver, turns.get(event.sessionID),
+          primary.get(event.sessionID));
       }));
   },
 };
