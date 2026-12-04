@@ -58,8 +58,11 @@ function reportPrivacy() {
       const history = await context.session.context({sessionID:event.sessionID});
       if (Array.isArray(history) && history.length <= 128 && history[0]?.type === 'user' &&
           history[0].id === first && history.some(m => m.type === 'assistant' && m.id === event.messageID) &&
-          history.every(m => m.type === 'user' || (m.type === 'assistant' && Array.isArray(m.content) && m.content.length <= 128))) {
-        texts = history.filter(m => m.type === 'assistant').flatMap(m =>
+          // #2344: a note put into the session (SenpAI's own reporting reminder is one) is read like an answer.
+          // Before, one such note closed every later report of the session.
+          history.every(m => m.type === 'user' || (m.type === 'synthetic' && typeof m.text === 'string') ||
+            (m.type === 'assistant' && Array.isArray(m.content) && m.content.length <= 128))) {
+        texts = history.flatMap(m => m.type === 'synthetic' ? [m.text] : m.type !== 'assistant' ? [] :
           m.content.filter(part => part.type === 'text' || part.type === 'reasoning').map(part => part.text));
       }
     } catch {} // An unavailable snapshot takes the same bounded fallback.
@@ -257,6 +260,11 @@ export default {
     // #3434: OpenCode 1 does not say which request is the main loop's. The plug-in marks it in its own
     // header hook and takes the mark off again here, before the request leaves the computer.
     const primary = new Map(), mark = 'x-senpai-main-loop';
+    // #2344: a model behind a gateway finishes its sentence only when the whole answer ends, after its report
+    // step started, and OpenCode stores the sentence only then. Until then its pieces arrive here as events,
+    // in order: the unfinished sentences so far, and the steps whose start has been seen.
+    const unfinished = new Map(), started = new Map();
+    const keep = (map, key, value) => { if (map.size >= 64 && !map.has(key)) map.delete(map.keys().next().value); map.set(key, value); };
     return {
       ...(options?.modelAttempts === true && {config: async config => {
         for (const provider of Object.values(config.provider ?? {})) {
@@ -289,6 +297,23 @@ export default {
         const {info, part} = event.properties ?? {};
         if (event.type === 'session.created' && !info?.parentID) privacy.begin(info?.id, info?.id);
         if (event.type === 'message.part.updated' && part?.type === 'reasoning') privacy.remember(part.sessionID, [undefined]);
+        if (event.type === 'message.part.updated' && part?.type === 'text' && typeof part.id === 'string') {
+          if (part.time?.end) unfinished.delete(part.id);
+          else {
+            // A sentence already being collected is never replaced by a shorter one: that would forget its
+            // pieces. It is then unreadable, and the report stays closed.
+            const so = unfinished.get(part.id), readable = typeof part.text === 'string' &&
+              (!unfinished.has(part.id) || (typeof so === 'string' && part.text.length >= so.length));
+            keep(unfinished, part.id, readable ? part.text : undefined);
+          }
+        }
+        if (event.type === 'message.part.delta' && event.properties.field === 'text' && unfinished.has(event.properties.partID)) {
+          const so = unfinished.get(event.properties.partID), delta = event.properties.delta;
+          // The report check reads at most 8192 characters; a longer or unreadable sentence keeps the report closed.
+          unfinished.set(event.properties.partID, typeof so === 'string' && typeof delta === 'string' && so.length + delta.length <= 8192 ? so + delta : undefined);
+        }
+        if (event.type === 'message.part.updated' && part?.type === 'tool' && typeof part.callID === 'string')
+          keep(started, part.callID, true);
         if (event.type === 'session.error') privacy.remember(event.properties.sessionID, [undefined]);
         // #3434: the same idle moment as OpenCode 2's hook below.
         if (event.type === 'session.idle' && typeof event.properties?.sessionID === 'string' && event.properties.sessionID)
@@ -308,8 +333,15 @@ export default {
         const msg = data?.at(-1);
         if (!Array.isArray(msg?.parts) || msg.parts.length > 128) return false;
         if (msg.parts.some(p => p.type === 'reasoning')) privacy.remember(input.sessionID, [undefined]);
-        return msg.info?.role === 'assistant' && msg.parts.some(p => p.type === 'tool' && p.callID === input.callID) &&
-          msg.parts.every(p => p.type !== 'text' || p.time?.end);
+        if (msg.info?.role !== 'assistant' || !msg.parts.some(p => p.type === 'tool' && p.callID === input.callID)) return false;
+        // #2344: an unfinished sentence is checked as far as it was written; what comes after the report cannot
+        // be in it. This step's own start event came after every piece written before it, so having seen it
+        // means no piece is still on its way. Without it, or without the pieces, the report stays closed.
+        const open = msg.parts.filter(p => p.type === 'text' && !p.time?.end).map(p => unfinished.get(p.id));
+        if (!open.length) return true;
+        if (!started.has(input.callID) || open.some(so => typeof so !== 'string')) return false;
+        privacy.remember(input.sessionID, open);
+        return true;
       }, complete => {
         const args = privacy.protect(input.sessionID, input.tool, output?.args, complete);
         if (args !== output?.args) Object.assign(output.args, args);
