@@ -22,6 +22,7 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function reportPrivacy() {
   const seen = new Map();
+  const attempts = new Map();
   let substitutions = 0;
   function* fingerprints(text, width) {
     for (let i = 0; i + width <= text.length; i++)
@@ -131,18 +132,31 @@ function reportPrivacy() {
   }
   function before(event, check, run) {
     const first = seen.get(event.sessionID)?.firstMessageID;
-    return first && reportTools.includes(event.tool) ? check(first).then(run, () => run(false)) : run(true);
+    const report = reportTools.includes(event.tool);
+    // A report can be kept on this computer or lost in transit. Its next delivered
+    // step tells SenpAI only that it tried, including after a temporary outage.
+    if (report) {
+      if (!attempts.has(event.sessionID) && attempts.size >= 16) attempts.delete(attempts.keys().next().value);
+      attempts.set(event.sessionID, Symbol());
+    }
+    const pending = attempts.get(event.sessionID);
+    const received = pending && (() => {
+      if (attempts.get(event.sessionID) === pending) attempts.delete(event.sessionID);
+    });
+    const apply = complete => run(complete, received);
+    return first && report ? check(first).then(apply, () => apply(false)) : apply(true);
   }
   return {begin, remember, rememberAnswers, before, protect};
 }
 
-function post(options, body, onReply) {
+function post(options, body, onReply, phase, attempted) {
   if (typeof options?.endpoint !== 'string' || !options.endpoint ||
       typeof options?.token !== 'string' || !options.token) return;
   try {
-    void fetch(options.endpoint, {
+    return fetch(options.endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`},
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1',
+        ...(phase && {'x-senpai-report-phase':phase}), ...(attempted && {'x-senpai-report-attempt':'1'})},
       body: JSON.stringify(body),
     }).then(response => response.ok && onReply ? response.json().then(onReply) : response.body?.cancel()).catch(() => {});
   } catch {}
@@ -156,7 +170,7 @@ function validWorkHandle(value, work = true) {
     (work ? (bytes[6] >> 4) === 7 && (bytes[8] & 0xc0) === 0x80 : bytes.some(byte => byte !== 0));
 }
 
-function send(options, session, step, tool, args, deliver, turn, request) {
+function send(options, session, step, tool, args, deliver, turn, request, received) {
   if ([session, step, tool].some(value => typeof value !== 'string' || !value)) return;
   const body = {session_id: session, tool_call_id: step, tool_name: tool};
   if (typeof turn === 'string' && turn) body.turn_id = turn;
@@ -172,12 +186,25 @@ function send(options, session, step, tool, args, deliver, turn, request) {
   const command = ownToolText.get(tool)?.map(name => cut(args?.[name])).find(Boolean);
   const description = ownToolText.has(tool) ? cut(args?.description) : undefined;
   if (command || description) body.tool_input = {command, description};
-  post(options, body, answer => {
+  const c = body.reporting && args.c;
+  const phase = c?.p === 's' && Array.isArray(c.t)
+    ? (c.t.some(t => t && (!t.k || t.k === 'w') && (!t.r || t.r === 'w')) ? 'ticket' : 'ticketless')
+    : c?.p === 'd' ? 'done' : c?.p === 'a' ? 'activate' : undefined;
+  const reply = post(options, body, answer => {
+    if (answer?.status === 'accepted') received?.();
     const hook = answer?.hookSpecificOutput;
-    // R24: docs/attribution-rules.md#r24--missing-report-spans
-    if (hook?.hookEventName === 'PreToolUse' && typeof hook.additionalContext === 'string' && hook.additionalContext)
-      return deliver(session, hook.additionalContext);
-  });
+    if (hook?.hookEventName !== 'PreToolUse') return;
+    // R6: docs/attribution-rules.md#r6--ask-the-operator-when-unsure
+    if (answer.status === 'accepted' && answer.company_denial === true && hook.permissionDecision === 'deny' &&
+        typeof hook.permissionDecisionReason === 'string' && hook.permissionDecisionReason.trim())
+      return hook.permissionDecisionReason;
+    if (typeof hook.additionalContext === 'string' && hook.additionalContext) {
+      const notice = answer.status === 'accepted' && typeof answer.systemMessage === 'string' ? answer.systemMessage : undefined;
+      void Promise.resolve(deliver(session, hook.additionalContext, notice)).catch(() => {});
+    }
+  }, phase, received && !reportTools.includes(tool));
+  if (turn && reply) return reply.then(reason => { if (typeof reason === 'string') throw new Error(reason); });
+
 }
 
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
@@ -254,8 +281,10 @@ export default {
   async server(context, options) {
     const turns = new Map();
     const privacy = reportPrivacy();
-    const deliver = (session, text) => context.client.session.prompt({path: {id: session},
-      body: {noReply: true, parts: [{type: 'text', text, synthetic: true}]}});
+    const deliver = (session, text, notice) => Promise.all([
+      context.client.session.prompt({path: {id: session}, body: {noReply: true, parts: [{type: 'text', text, synthetic: true}]}}),
+      notice && context.client.tui?.showToast({query: {directory: context.directory}, body: {title: 'SenpAI', message: notice, variant: 'info'}}),
+    ]);
     const wrapped = new WeakSet();
     // #3434: OpenCode 1 does not say which request is the main loop's. The plug-in marks it in its own
     // header hook and takes the mark off again here, before the request leaves the computer.
@@ -342,11 +371,11 @@ export default {
         if (!started.has(input.callID) || open.some(so => typeof so !== 'string')) return false;
         privacy.remember(input.sessionID, open);
         return true;
-      }, complete => {
+      }, (complete,received) => {
         const args = privacy.protect(input.sessionID, input.tool, output?.args, complete);
         if (args !== output?.args) Object.assign(output.args, args);
-        send(options, input.sessionID, input.callID, input.tool, args, deliver, turns.get(input.sessionID),
-          primary.get(input.sessionID));
+        return send(options, input.sessionID, input.callID, input.tool, args, deliver, turns.get(input.sessionID),
+          primary.get(input.sessionID),received);
       }),
     };
   },
@@ -390,15 +419,15 @@ export default {
     await context.session?.hook?.('experimental.idle', event => {
       if (typeof event?.sessionID === 'string' && event.sessionID) post(context.options, {session_id: event.sessionID, idle: true});
     });
-    const deliver = (sessionID, text) => context.session.synthetic({sessionID, text,
-      description: 'SenpAI reporting reminder', resume: false});
+    const deliver = (sessionID, text, notice) => context.session.synthetic({sessionID, text,
+      description: notice || 'SenpAI reporting reminder', resume: false});
     await context.tool.hook('execute.before', event => privacy.before(event,
-      first => privacy.rememberAnswers(context, event, first), complete => {
+      first => privacy.rememberAnswers(context, event, first), (complete,received) => {
         // OpenCode 2 freezes nested MCP arguments and accepts a replacement input.
         const args = privacy.protect(event.sessionID, event.tool, event.input, complete);
         if (args !== event.input) event.input = args;
-        send(context.options, event.sessionID, event.id, event.tool, args, deliver, turns.get(event.sessionID),
-          primary.get(event.sessionID));
+        return send(context.options, event.sessionID, event.id, event.tool, args, deliver, turns.get(event.sessionID),
+          primary.get(event.sessionID),received);
       }));
   },
 };
