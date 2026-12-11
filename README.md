@@ -45,8 +45,12 @@ reporting-tool key or model-provider key in the plug-in options.
 There is one attempt per step, with a five-second timeout and no redirects or retry.
 The hook returns immediately, without waiting for a response.
 A successful response can carry the server's reporting reminder or steering
-text. The plug-in adds that text to the same OpenCode session without rejecting
-the tool or starting another model run. OpenCode keeps it in its normal history.
+text. The plug-in never rejects the tool or starts another model run for it.
+On OpenCode 1 the text is added to the end of the session's next tool result,
+after the line `[SenpAI note, not from the tool]`, so the developer sees it there
+and the model reads it while it goes on working; a note with no later tool
+result is dropped. On OpenCode 2 it is added to the session as a note, kept in
+its normal history.
 The server decides whether to send it; the plug-in has no reporting rules.
 An error, timeout, invalid JSON or an unrecognized answer does nothing.
 A failed call does not stop the tool step. The server can therefore miss a call

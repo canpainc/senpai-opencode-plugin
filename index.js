@@ -281,10 +281,15 @@ export default {
   async server(context, options) {
     const turns = new Map();
     const privacy = reportPrivacy();
-    const deliver = (session, text, notice) => Promise.all([
-      context.client.session.prompt({path: {id: session}, body: {noReply: true, parts: [{type: 'text', text, synthetic: true}]}}),
-      notice && context.client.tui?.showToast({query: {directory: context.directory}, body: {title: 'SenpAI', message: notice, variant: 'info'}}),
-    ]);
+    // #2344: OpenCode 1 has no note beside a tool call. Put into the session as a message, the note reads as
+    // the user's new request: the model answers it and the run ends with the work unfinished. So the note
+    // waits here and goes to the model with the session's next tool result, as it does in Claude Code.
+    const notes = new Map();
+    const deliver = (session, text, notice) => {
+      if (notes.size >= 64 && !notes.has(session)) notes.delete(notes.keys().next().value);
+      notes.set(session, text);
+      return notice && context.client.tui?.showToast({query: {directory: context.directory}, body: {title: 'SenpAI', message: notice, variant: 'info'}});
+    };
     const wrapped = new WeakSet();
     // #3434: OpenCode 1 does not say which request is the main loop's. The plug-in marks it in its own
     // header hook and takes the mark off again here, before the request leaves the computer.
@@ -355,6 +360,12 @@ export default {
           privacy.remember(input.sessionID, parts.map(part => part.type === 'text' ? part.text : undefined));
           turns.set(input.sessionID, output.message.id);
         }
+      },
+      'tool.execute.after': async (input, output) => {
+        const note = notes.get(input?.sessionID);
+        if (note === undefined || typeof output?.output !== 'string') return;
+        notes.delete(input.sessionID);
+        output.output += `\n\n[SenpAI note, not from the tool] ${note}`;
       },
       'tool.execute.before': (input, output) => privacy.before(input, async () => {
         // V1 can call a tool during text and can finish reasoning without the text hook.
