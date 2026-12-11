@@ -430,8 +430,40 @@ export default {
     await context.session?.hook?.('experimental.idle', event => {
       if (typeof event?.sessionID === 'string' && event.sessionID) post(context.options, {session_id: event.sessionID, idle: true});
     });
-    const deliver = (sessionID, text, notice) => context.session.synthetic({sessionID, text,
-      description: notice || 'SenpAI reporting reminder', resume: false});
+    // #2344: as on OpenCode 1, a note put into the session is answered by the model as if the user had asked,
+    // and the run ends there. It waits and goes to the model with the session's next tool result.
+    const notes = new Map();
+    const deliver = (sessionID, text) => {
+      if (notes.size >= 64 && !notes.has(sessionID)) notes.delete(notes.keys().next().value);
+      notes.set(sessionID, text);
+    };
+    await context.tool.hook('execute.after', event => {
+      const note = notes.get(event?.sessionID);
+      // The model reads the text parts of a result; a result without one keeps the note for the next.
+      const last = note !== undefined && event.status === 'completed' && Array.isArray(event.result?.content)
+        ? event.result.content.findLast(part => part?.type === 'text' && typeof part.text === 'string') : undefined;
+      if (!last) return;
+      notes.delete(event.sessionID);
+      last.text += `\n\n[SenpAI note, not from the tool] ${note}`;
+    });
+    // #2344: through an OpenAI-compatible gateway OpenCode 2 sends no caching marks for Claude, so every call
+    // pays the full input price. On a computer enrolled with LiteLLM, ask for Anthropic's marks on the Claude
+    // models of such providers, and only where no cache format was chosen. Other models are not touched.
+    if (context.options?.modelAttempts === true) try {
+      const kind = '@opencode/ai/providers/openai-compatible', listed = new Map();
+      await context.provider.transform(providers => {
+        for (const {provider} of providers.list()) if (provider?.id) listed.set(provider.id, provider.package);
+      });
+      await context.model.transform(models => {
+        for (const model of models.list()) {
+          // A model says its own kind or takes its provider's. A company's own provider entry is not in
+          // OpenCode's list and its models name no kind: that is the gateway case.
+          const own = model.package ?? (listed.has(model.providerID) ? listed.get(model.providerID) : kind);
+          if (own !== kind || model.compatibility?.cacheFormat !== undefined || !/claude/i.test(String(model.modelID ?? model.id))) continue;
+          models.update(model.providerID, model.id, entry => { entry.compatibility = {cacheFormat: 'anthropic', ...entry.compatibility}; });
+        }
+      });
+    } catch {} // An OpenCode without these calls keeps its own caching.
     await context.tool.hook('execute.before', event => privacy.before(event,
       first => privacy.rememberAnswers(context, event, first), (complete,received) => {
         // OpenCode 2 freezes nested MCP arguments and accepts a replacement input.

@@ -49,8 +49,18 @@ text. The plug-in never rejects the tool or starts another model run for it.
 On OpenCode 1 the text is added to the end of the session's next tool result,
 after the line `[SenpAI note, not from the tool]`, so the developer sees it there
 and the model reads it while it goes on working; a note with no later tool
-result is dropped. On OpenCode 2 it is added to the session as a note, kept in
-its normal history.
+result is dropped. On OpenCode 2 it is added the same way, to the last text part
+of the next tool result.
+
+On OpenCode 2, on a computer enrolled with LiteLLM (`modelAttempts`), the plug-in
+asks OpenCode to send Anthropic's caching marks for Claude models reached through
+an OpenAI-compatible provider (`compatibility.cacheFormat: "anthropic"`); without
+them such a gateway caches nothing and every call pays the full input price. A
+model that already names a cache format, any other model and any other kind of
+provider are left as they are. OpenCode does not tell a plug-in the kind of a
+provider entry the company wrote itself, so every such entry is taken as the
+gateway: a company that writes its own entry for another kind of provider and
+does not want the marks there sets that model's `compatibility.cacheFormat`.
 The server decides whether to send it; the plug-in has no reporting rules.
 An error, timeout, invalid JSON or an unrecognized answer does nothing.
 A failed call does not stop the tool step. The server can therefore miss a call
