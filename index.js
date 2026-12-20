@@ -16,7 +16,7 @@ const reportWords = new Set(('? a b c d e f g i k n o p q r s t u w x pd pt kind
   'other defect_id defect_label evidence_locator origin_unknown_reason mixed_scope exposure branch shipped unknown later ' +
   'unrelated work context introduced_by work_item pull_request repository commit crm_record ci_run ci_attempt ci_job build ' +
   'artifact artifact_location deployment environment destination_id ref_name old_oid new_oid status algorithm value sha1 ' +
-  'sha256 proposed accepted up_to_date rejected events compact_ack').split(' '));
+  'sha256 proposed accepted up_to_date rejected').split(' '));
 const plainId = /^(?:#[1-9]\d*|(?:repo:)?\d+|#?[A-Z][A-Z0-9_]*-[1-9]\d*|[0-9a-f]{8}|[0-9a-f]{40}|[0-9a-f]{64})$/;
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
@@ -170,6 +170,14 @@ function validWorkHandle(value, work = true) {
     (work ? (bytes[6] >> 4) === 7 && (bytes[8] & 0xc0) === 0x80 : bytes.some(byte => byte !== 0));
 }
 
+// #4296, R24 (docs/attribution-rules.md#r24--missing-report-spans): a report carries the id of the step
+// that sends it, over anything the model wrote. The server pairs the two by that id, and not by a work
+// handle that other calls and other sessions also name.
+function withStepId(tool, args, step) {
+  return reportTools.includes(tool) && args && typeof args === 'object' && typeof step === 'string' && step
+    ? {...args, step_id: step} : args;
+}
+
 function send(options, session, step, tool, args, deliver, turn, request, received) {
   if ([session, step, tool].some(value => typeof value !== 'string' || !value)) return;
   const body = {session_id: session, tool_call_id: step, tool_name: tool};
@@ -177,7 +185,7 @@ function send(options, session, step, tool, args, deliver, turn, request, receiv
   if (request) body.request_key = request;
   const handle = args?.c?.w;
   if (reportTools.includes(tool) && validWorkHandle(handle))
-    body.reporting = {work_handle: handle};
+    body.reporting = args.step_id === step ? {work_handle: handle, exact: true} : {work_handle: handle};
   // #3434: the step's command line (or the file or pattern it names) and its stated reason, as the hooks of
   // Claude Code and Codex send them; nothing else of the arguments. Only for OpenCode's own tools: a connected
   // tool's arguments are content (a ticket's text, a query). The server masks keys before storing.
@@ -383,7 +391,7 @@ export default {
         privacy.remember(input.sessionID, open);
         return true;
       }, (complete,received) => {
-        const args = privacy.protect(input.sessionID, input.tool, output?.args, complete);
+        const args = withStepId(input.tool, privacy.protect(input.sessionID, input.tool, output?.args, complete), input.callID);
         if (args !== output?.args) Object.assign(output.args, args);
         return send(options, input.sessionID, input.callID, input.tool, args, deliver, turns.get(input.sessionID),
           primary.get(input.sessionID),received);
@@ -467,7 +475,7 @@ export default {
     await context.tool.hook('execute.before', event => privacy.before(event,
       first => privacy.rememberAnswers(context, event, first), (complete,received) => {
         // OpenCode 2 freezes nested MCP arguments and accepts a replacement input.
-        const args = privacy.protect(event.sessionID, event.tool, event.input, complete);
+        const args = withStepId(event.tool, privacy.protect(event.sessionID, event.tool, event.input, complete), event.id);
         if (args !== event.input) event.input = args;
         return send(context.options, event.sessionID, event.id, event.tool, args, deliver, turns.get(event.sessionID),
           primary.get(event.sessionID),received);
