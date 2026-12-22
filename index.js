@@ -18,6 +18,11 @@ const reportWords = new Set(('? a b c d e f g i k n o p q r s t u w x pd pt kind
   'artifact artifact_location deployment environment destination_id ref_name old_oid new_oid status algorithm value sha1 ' +
   'sha256 proposed accepted up_to_date rejected').split(' '));
 const plainId = /^(?:#[1-9]\d*|(?:repo:)?\d+|#?[A-Z][A-Z0-9_]*-[1-9]\d*|[0-9a-f]{8}|[0-9a-f]{40}|[0-9a-f]{64})$/;
+// #4296: a ticket named with its repository (owner/repo#12), and the source names our own list of sources gives.
+// Both are what a report is for, so they pass also when the prompt names them or the conversation is unknown.
+const ticketName = value => /^(?:#|(?:[\w.-]+\/)+[\w.-]+#)[1-9]\d{0,9}$/.test(value) && text(value, 300);
+const id = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const sourceName = new RegExp(`^(?:(?:source-|repo:)?${id}|source-${id}:${id}:site|issues)$`, 'i');
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function reportPrivacy() {
@@ -86,7 +91,8 @@ function reportPrivacy() {
     // or repeats nothing of the conversation.
     function repeated(value, name, depth = 0) {
       if (typeof value === 'string')
-        return reportWords.has(value) || plainId.test(value) || uuid(value.replace(/^source-/, '')) || !unsafe(value) ? null : name;
+        return reportWords.has(value) || plainId.test(value) || sourceName.test(value) ||
+          (name === 'i' && ticketName(value)) || !unsafe(value) ? null : name;
       if (value === null || typeof value !== 'object') return null;
       if (depth > 8) return name;
       for (const [key, item] of Object.entries(value)) {
@@ -112,7 +118,7 @@ function reportPrivacy() {
       if (Object.keys(result).some(left(body))) result = Object.fromEntries(Object.entries(result).filter(([key]) => !left(body)(key)));
       if (unsafe(body.k)) result = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'k'));
       if (unsafe(body.e)) {
-        const target = typeof ticket === 'string' && /^#[1-9][0-9]{0,9}$/.test(ticket) ? ' on '+ticket : '';
+        const target = typeof ticket === 'string' && ticketName(ticket) ? ' on '+ticket : '';
         result = {...result, e:verb+' work'+target+'.'};
       }
       if (result !== body) channel('senpai.opencode.report_substitutions').publish(++substitutions);
@@ -127,7 +133,9 @@ function reportPrivacy() {
     // The name and the sentence were handled above; everything else is checked whatever its place.
     const found = repeated(c ? {...next, c:Object.fromEntries(Object.entries(next.c).filter(([key, item]) =>
       !(['o','e'].includes(key) && typeof item === 'string')))} : next, 'the report');
-    if (found) throw new Error('SenpAI kept this report on the computer. Supply independent metadata for '+found+'.');
+    if (found) throw Object.assign(new Error('SenpAI kept this report on the computer. '+(found === 'i'
+      ? 'i is not a ticket name like #12, owner/repo#12 or ABC-12.' : 'Supply independent metadata for '+found+'.')),
+      {kept: (c?.p === 's' ? 'start ' : 'other ')+(reportWords.has(found) ? found : 'other')});
     return next;
   }
   function before(event, check, run) {
@@ -135,28 +143,33 @@ function reportPrivacy() {
     const report = reportTools.includes(event.tool);
     // A report can be kept on this computer or lost in transit. Its next delivered
     // step tells SenpAI only that it tried, including after a temporary outage.
+    // #4296: and, when this computer kept it, whether it was a start and the name of the field.
     if (report) {
       if (!attempts.has(event.sessionID) && attempts.size >= 16) attempts.delete(attempts.keys().next().value);
-      attempts.set(event.sessionID, Symbol());
+      attempts.set(event.sessionID, {kept: attempts.get(event.sessionID)?.kept});
     }
     const pending = attempts.get(event.sessionID);
-    const received = pending && (() => {
+    const received = pending && Object.assign(() => {
       if (attempts.get(event.sessionID) === pending) attempts.delete(event.sessionID);
-    });
-    const apply = complete => run(complete, received);
+    }, {kept: pending.kept});
+    const apply = complete => {
+      try { return run(complete, received); }
+      catch (error) { if (pending && error.kept) pending.kept = error.kept; throw error; }
+    };
     return first && report ? check(first).then(apply, () => apply(false)) : apply(true);
   }
-  return {begin, remember, rememberAnswers, before, protect};
+  return {begin, remember, rememberAnswers, before, protect, kept: session => attempts.get(session)?.kept};
 }
 
-function post(options, body, onReply, phase, attempted) {
+function post(options, body, onReply, phase, attempted, kept) {
   if (typeof options?.endpoint !== 'string' || !options.endpoint ||
       typeof options?.token !== 'string' || !options.token) return;
   try {
     return fetch(options.endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
       headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1',
-        ...(phase && {'x-senpai-report-phase':phase}), ...(attempted && {'x-senpai-report-attempt':'1'})},
+        ...(phase && {'x-senpai-report-phase':phase}), ...(attempted && {'x-senpai-report-attempt':'1'}),
+        ...(kept && {'x-senpai-report-kept':kept})},
       body: JSON.stringify(body),
     }).then(response => response.ok && onReply ? response.json().then(onReply) : response.body?.cancel()).catch(() => {});
   } catch {}
@@ -210,7 +223,7 @@ function send(options, session, step, tool, args, deliver, turn, request, receiv
       const notice = answer.status === 'accepted' && typeof answer.systemMessage === 'string' ? answer.systemMessage : undefined;
       void Promise.resolve(deliver(session, hook.additionalContext, notice)).catch(() => {});
     }
-  }, phase, received && !reportTools.includes(tool));
+  }, phase, received && !reportTools.includes(tool), received?.kept);
   if (turn && reply) return reply.then(reason => { if (typeof reason === 'string') throw new Error(reason); });
 
 }
@@ -359,7 +372,7 @@ export default {
         if (event.type === 'session.error') privacy.remember(event.properties.sessionID, [undefined]);
         // #3434: the same idle moment as OpenCode 2's hook below.
         if (event.type === 'session.idle' && typeof event.properties?.sessionID === 'string' && event.properties.sessionID)
-          post(options, {session_id: event.properties.sessionID, idle: true});
+          post(options, {session_id: event.properties.sessionID, idle: true}, undefined, undefined, false, privacy.kept(event.properties.sessionID));
       },
       'experimental.text.complete': async (input, output) => privacy.remember(input.sessionID, [output.text]),
       'chat.message': async (input, output) => {
@@ -436,7 +449,7 @@ export default {
     // #3434: OpenCode has no "session closed". The moment a session goes idle is sent as its end;
     // the server opens the session again at its next step.
     await context.session?.hook?.('experimental.idle', event => {
-      if (typeof event?.sessionID === 'string' && event.sessionID) post(context.options, {session_id: event.sessionID, idle: true});
+      if (typeof event?.sessionID === 'string' && event.sessionID) post(context.options, {session_id: event.sessionID, idle: true}, undefined, undefined, false, privacy.kept(event.sessionID));
     });
     // #2344: as on OpenCode 1, a note put into the session is answered by the model as if the user had asked,
     // and the run ends there. It waits and goes to the model with the session's next tool result.
