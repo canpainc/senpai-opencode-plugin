@@ -460,7 +460,7 @@ export default {
           keep(started, part.callID, true);
         if (event.type === 'message.part.updated' && part?.type === 'tool' && ['completed', 'error'].includes(part.state?.status)) {
           const {status, output, error, metadata, time} = part.state;
-          const outcome = status === 'completed' ? (!Number.isInteger(metadata?.exit) && /User aborted the command\s*<\/shell_metadata>\s*$/.test(output) ? 'cancelled' : 'succeeded')
+          const outcome = status === 'completed' ? (!Number.isInteger(metadata?.exit) && /User aborted the command\s*<\/shell_metadata>\s*(?:\[SenpAI note, not from the tool\] [^]*)?$/.test(output) ? 'cancelled' : 'succeeded')
             : refusedStep.test(error) ? 'refused' : metadata?.interrupted === true || error === 'Tool execution aborted' ? 'cancelled' : 'failed';
           results.end(part.sessionID, part.callID, outcome, status === 'completed' ? output : error, metadata?.exit, time?.end - time?.start || undefined);
         }
