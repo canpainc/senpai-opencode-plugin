@@ -199,13 +199,15 @@ function reportPrivacy() {
   return {begin, remember, rememberAnswers, before, protect, kept: session => attempts.get(session)?.kept};
 }
 
+// The version in package.json: this one file reads no other.
+const version = '0.3.21';
 function post(options, body, onReply, phase, attempted, kept) {
   if (typeof options?.endpoint !== 'string' || !options.endpoint ||
       typeof options?.token !== 'string' || !options.token) return;
   try {
     return fetch(options.endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1', 'x-senpai-step-results':'1',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1', 'x-senpai-step-results':'1', 'x-senpai-addon-version':version,
         ...(phase && {'x-senpai-report-phase':phase}), ...(attempted && {'x-senpai-report-attempt':'1'}),
         ...(kept && {'x-senpai-report-kept':kept})},
       body: JSON.stringify(body),

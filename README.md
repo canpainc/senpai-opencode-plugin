@@ -4,7 +4,7 @@ This plug-in makes one call before an OpenCode tool step, and one after it when 
 id (`session_id`), the step id (`tool_call_id`), the tool name (`tool_name`) and
 the step's command (below) to the one address supplied in its settings. The native user-message id (`turn_id`)
 lets the server remind once per turn; synthetic reminders do not start a turn. One source file supports OpenCode 1
-and 2. A before-step call proves neither completion nor success.
+and 2. A before-step call proves neither completion nor success. It also names the plug-in's version (`x-senpai-addon-version`).
 
 For computers enrolled with LiteLLM, Setup also sets `modelAttempts`. On a model request the plug-in sends OpenCode’s session ID and a new request key to the same address. When it sees the provider’s ID in the reply, it sends that ID with the same request key. Failed calls keep their original key. The gateway supplies the price. The plug-in forwards the response to OpenCode as it arrives and inspects at most the first 32 KiB for the ID. Native trace and log export stay off.
 
