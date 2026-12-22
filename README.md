@@ -1,6 +1,6 @@
 # SenpAI OpenCode plug-in
 
-This plug-in makes one call before an OpenCode tool step. It sends the session
+This plug-in makes one call before an OpenCode tool step, and one after it when the company keeps results (below). It sends the session
 id (`session_id`), the step id (`tool_call_id`), the tool name (`tool_name`) and
 the step's command (below) to the one address supplied in its settings. The native user-message id (`turn_id`)
 lets the server remind once per turn; synthetic reminders do not start a turn. One source file supports OpenCode 1
@@ -31,8 +31,23 @@ Code and Codex send for a step. The server masks keys, passwords and e-mail
 addresses in them before storing, and drops both when the company's "keep
 OpenCode text" policy is off.
 
-Apart from these two texts and that compact handle, it never sends tool
-arguments. It never sends prompts, answers, file contents, command output,
+After a step it sends what the step returned to the model, or its error text,
+with the outcome, the size, the exit code and the duration, in a request of its
+own to the same address with `/result` added. It does so only when the server's
+answer to that step's start said the company keeps OpenCode text
+(`keep_result: true`); without that word, as from an older server or when the
+answer did not come, nothing of the result leaves the computer. A file the step
+read or a command's output is part of its result. The server masks keys,
+passwords and e-mail addresses before storing. A text over 256 KB is left out
+and only its size is sent; so is the text of `task`, `subagent`, `question` and
+the to-do tools, which return what a person or a model wrote. For a step refused
+by a permission rule or by the person only that fact is sent, never the person's
+words. The model reads its result without waiting for this. It is sent once: a
+result that could not be delivered is dropped, and the next one that arrives
+says how many were (`lost`).
+
+Apart from these texts and that compact handle, it never sends tool
+arguments. It never sends prompts, answers,
 repository names, branches or commits. It never reads or writes files, reads
 environment variables, starts a process, adds a data label or installs a service.
 It has no dependencies. OpenCode supplies its options: `endpoint` (the complete
@@ -42,7 +57,7 @@ person, and goes in the Authorization header, never the body or a log.
 Never put the company source/registration credential, gateway signing key,
 reporting-tool key or model-provider key in the plug-in options.
 
-There is one attempt per step, with a five-second timeout and no redirects or retry.
+There is one attempt per call, with a five-second timeout and no redirects or retry.
 The hook returns immediately, without waiting for a response.
 A successful response can carry the server's reporting reminder or steering
 text. The plug-in never rejects the tool or starts another model run for it.

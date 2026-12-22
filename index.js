@@ -167,7 +167,7 @@ function post(options, body, onReply, phase, attempted, kept) {
   try {
     return fetch(options.endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1', 'x-senpai-step-results':'1',
         ...(phase && {'x-senpai-report-phase':phase}), ...(attempted && {'x-senpai-report-attempt':'1'}),
         ...(kept && {'x-senpai-report-kept':kept})},
       body: JSON.stringify(body),
@@ -191,7 +191,7 @@ function withStepId(tool, args, step) {
     ? {...args, step_id: step} : args;
 }
 
-function send(options, session, step, tool, args, deliver, turn, request, received) {
+function send(options, session, step, tool, args, deliver, turn, request, received, results) {
   if ([session, step, tool].some(value => typeof value !== 'string' || !value)) return;
   const body = {session_id: session, tool_call_id: step, tool_name: tool};
   if (typeof turn === 'string' && turn) body.turn_id = turn;
@@ -211,7 +211,9 @@ function send(options, session, step, tool, args, deliver, turn, request, receiv
   const phase = c?.p === 's' && Array.isArray(c.t)
     ? (c.t.some(t => t && (!t.k || t.k === 'w') && (!t.r || t.r === 'w')) ? 'ticket' : 'ticketless')
     : c?.p === 'd' ? 'done' : c?.p === 'a' ? 'activate' : undefined;
+  const result = reportTools.includes(tool) ? undefined : results.begin(session, step, tool);
   const reply = post(options, body, answer => {
+    result?.answer(answer);
     if (answer?.status === 'accepted') received?.();
     const hook = answer?.hookSpecificOutput;
     if (hook?.hookEventName !== 'PreToolUse') return;
@@ -224,9 +226,57 @@ function send(options, session, step, tool, args, deliver, turn, request, receiv
       void Promise.resolve(deliver(session, hook.additionalContext, notice)).catch(() => {});
     }
   }, phase, received && !reportTools.includes(tool), received?.kept);
+  if (result) void Promise.resolve(reply).then(result.settled);
   if (turn && reply) return reply.then(reason => { if (typeof reason === 'string') throw new Error(reason); });
 
 }
+
+// #4295: what a step returned, or why it failed. OpenCode tells it here as an event, after the step, so nothing
+// waits for it. It leaves the computer in a request of its own, once, and only when the answer to this very
+// step's start said the company keeps such text (`keep_result`). An older server never says so.
+// These tools return what a person or a model wrote: only how they ended and the size is sent.
+const wordsTools = new Set(['task', 'subagent', 'question', 'todowrite', 'todoread']);
+const resultLimit = 256 * 1024;
+function stepResults(options) {
+  const steps = new Map(), name = (session, step) => session + ' ' + step;
+  let lost = 0, sending = 0;
+  function deliver(key, step) {
+    if (!step.settled || !step.end) return;
+    steps.delete(key);
+    if (step.allowed === false) return;
+    if (!step.allowed || sending >= 8) { lost++; return; }
+    const missed = lost;
+    lost = 0; sending++;
+    fetch(options.endpoint + '/result', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`},
+      body: JSON.stringify({...step.end, ...(missed && {lost: missed})}),
+    }).then(response => { void response.body?.cancel().catch(() => {}); return response.ok; }, () => false)
+      .then(ok => { sending--; if (!ok) lost += missed + 1; });
+  }
+  return {
+    begin(session, id, tool) {
+      const key = name(session, id), step = {tool, start: Date.now()};
+      if (steps.size >= 256 && !steps.has(key)) steps.delete(steps.keys().next().value);
+      steps.set(key, step);
+      return {answer: reply => { step.allowed = reply?.keep_result === true; }, settled: () => { step.settled = true; deliver(key, step); }};
+    },
+    // The model reads SenpAI's note under a result; the note is not what the tool returned.
+    note(session, id, text) { const step = steps.get(name(session, id)); if (step) step.note = text; },
+    end(session, id, outcome, text, exit, took) {
+      const key = name(session, id), step = steps.get(key);
+      if (!step || step.end || step.allowed === false) return void steps.delete(key);
+      if (step.note && typeof text === 'string' && text.endsWith(step.note)) text = text.slice(0, -step.note.length);
+      // Why a person refused a step is that person's words.
+      const bytes = typeof text === 'string' && outcome !== 'refused' ? Buffer.byteLength(text) : undefined;
+      step.end = {session_id: session, tool_call_id: id, tool_name: step.tool, outcome, bytes,
+        text: bytes && bytes <= resultLimit && !wordsTools.has(step.tool) ? text : undefined,
+        exit_code: Number.isInteger(exit) ? exit : undefined, duration_ms: Math.max(0, Math.round(took ?? Date.now() - step.start))};
+      deliver(key, step);
+    },
+  };
+}
+const refusedStep = /^The user (?:has specified a rule|rejected)/;
 
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function startAttempt(options, session, url, method) {
@@ -311,6 +361,7 @@ export default {
       notes.set(session, text);
       return notice && context.client.tui?.showToast({query: {directory: context.directory}, body: {title: 'SenpAI', message: notice, variant: 'info'}});
     };
+    const results = stepResults(options);
     const wrapped = new WeakSet();
     // #3434: OpenCode 1 does not say which request is the main loop's. The plug-in marks it in its own
     // header hook and takes the mark off again here, before the request leaves the computer.
@@ -369,6 +420,12 @@ export default {
         }
         if (event.type === 'message.part.updated' && part?.type === 'tool' && typeof part.callID === 'string')
           keep(started, part.callID, true);
+        if (event.type === 'message.part.updated' && part?.type === 'tool' && ['completed', 'error'].includes(part.state?.status)) {
+          const {status, output, error, metadata, time} = part.state;
+          const outcome = status === 'completed' ? (!Number.isInteger(metadata?.exit) && /User aborted the command\s*<\/shell_metadata>\s*$/.test(output) ? 'cancelled' : 'succeeded')
+            : refusedStep.test(error) ? 'refused' : metadata?.interrupted === true || error === 'Tool execution aborted' ? 'cancelled' : 'failed';
+          results.end(part.sessionID, part.callID, outcome, status === 'completed' ? output : error, metadata?.exit, time?.end - time?.start || undefined);
+        }
         if (event.type === 'session.error') privacy.remember(event.properties.sessionID, [undefined]);
         // #3434: the same idle moment as OpenCode 2's hook below.
         if (event.type === 'session.idle' && typeof event.properties?.sessionID === 'string' && event.properties.sessionID)
@@ -386,7 +443,9 @@ export default {
         const note = notes.get(input?.sessionID);
         if (note === undefined || typeof output?.output !== 'string') return;
         notes.delete(input.sessionID);
-        output.output += `\n\n[SenpAI note, not from the tool] ${note}`;
+        const added = `\n\n[SenpAI note, not from the tool] ${note}`;
+        output.output += added;
+        results.note(input.sessionID, input.callID, added);
       },
       'tool.execute.before': (input, output) => privacy.before(input, async () => {
         // V1 can call a tool during text and can finish reasoning without the text hook.
@@ -407,7 +466,7 @@ export default {
         const args = withStepId(input.tool, privacy.protect(input.sessionID, input.tool, output?.args, complete), input.callID);
         if (args !== output?.args) Object.assign(output.args, args);
         return send(options, input.sessionID, input.callID, input.tool, args, deliver, turns.get(input.sessionID),
-          primary.get(input.sessionID),received);
+          primary.get(input.sessionID),received,results);
       }),
     };
   },
@@ -454,6 +513,16 @@ export default {
     // #2344: as on OpenCode 1, a note put into the session is answered by the model as if the user had asked,
     // and the run ends there. It waits and goes to the model with the session's next tool result.
     const notes = new Map();
+    const results = stepResults(context.options);
+    // Every step's end, also of one the person stopped, which has no after-step hook.
+    void (async () => {
+      for await (const {type, data} of context.event.subscribe()) {
+        if (type === 'session.tool.success') results.end(data.sessionID, data.id, 'succeeded',
+          (Array.isArray(data.content) ? data.content : []).filter(part => part?.type === 'text').map(part => part.text).join('\n'), data.metadata?.exit);
+        if (type === 'session.tool.failed') results.end(data.sessionID, data.id, data.error?.type === 'aborted' ? 'cancelled'
+          : data.error?.type === 'permission.rejected' || refusedStep.test(data.error?.message) ? 'refused' : 'failed', data.error?.message);
+      }
+    })().catch(() => {}); // An OpenCode without this stream sends no results.
     const deliver = (sessionID, text) => {
       if (notes.size >= 64 && !notes.has(sessionID)) notes.delete(notes.keys().next().value);
       notes.set(sessionID, text);
@@ -465,7 +534,9 @@ export default {
         ? event.result.content.findLast(part => part?.type === 'text' && typeof part.text === 'string') : undefined;
       if (!last) return;
       notes.delete(event.sessionID);
-      last.text += `\n\n[SenpAI note, not from the tool] ${note}`;
+      const added = `\n\n[SenpAI note, not from the tool] ${note}`;
+      last.text += added;
+      results.note(event.sessionID, event.id, added);
     });
     // #2344: through an OpenAI-compatible gateway OpenCode 2 sends no caching marks for Claude, so every call
     // pays the full input price. On a computer enrolled with LiteLLM, ask for Anthropic's marks on the Claude
@@ -491,7 +562,7 @@ export default {
         const args = withStepId(event.tool, privacy.protect(event.sessionID, event.tool, event.input, complete), event.id);
         if (args !== event.input) event.input = args;
         return send(context.options, event.sessionID, event.id, event.tool, args, deliver, turns.get(event.sessionID),
-          primary.get(event.sessionID),received);
+          primary.get(event.sessionID),received,results);
       }));
   },
 };
