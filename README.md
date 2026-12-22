@@ -1,10 +1,10 @@
 # SenpAI OpenCode plug-in
 
-This plug-in makes one call before an OpenCode tool step. It sends the session
+This plug-in makes one call before an OpenCode tool step, and one after it when the company keeps results (below). It sends the session
 id (`session_id`), the step id (`tool_call_id`), the tool name (`tool_name`) and
 the step's command (below) to the one address supplied in its settings. The native user-message id (`turn_id`)
 lets the server remind once per turn; synthetic reminders do not start a turn. One source file supports OpenCode 1
-and 2. A before-step call proves neither completion nor success.
+and 2. A before-step call proves neither completion nor success. It also names the plug-in's version (`x-senpai-addon-version`).
 
 For computers enrolled with LiteLLM, Setup also sets `modelAttempts`. On a model request the plug-in sends OpenCode’s session ID and a new request key to the same address. When it sees the provider’s ID in the reply, it sends that ID with the same request key. Failed calls keep their original key. The gateway supplies the price. The plug-in forwards the response to OpenCode as it arrives and inspects at most the first 32 KiB for the ID. Native trace and log export stay off.
 
@@ -31,8 +31,23 @@ Code and Codex send for a step. The server masks keys, passwords and e-mail
 addresses in them before storing, and drops both when the company's "keep
 OpenCode text" policy is off.
 
-Apart from these two texts and that compact handle, it never sends tool
-arguments. It never sends prompts, answers, file contents, command output,
+After a step it sends what the step returned to the model, or its error text,
+with the outcome, the size, the exit code and the duration, in a request of its
+own to the same address with `/result` added. It does so only when the server's
+answer to that step's start said the company keeps OpenCode text
+(`keep_result: true`); without that word, as from an older server or when the
+answer did not come, nothing of the result leaves the computer. A file the step
+read or a command's output is part of its result. The server masks keys,
+passwords and e-mail addresses before storing. A text over 256 KB is left out
+and only its size is sent; so is the text of `task`, `subagent`, `question` and
+the to-do tools, which return what a person or a model wrote. For a step refused
+by a permission rule or by the person only that fact is sent, never the person's
+words. The model reads its result without waiting for this. It is sent once: a
+result that could not be delivered is dropped, and the next one that arrives
+says how many were (`lost`).
+
+Apart from these texts and that compact handle, it never sends tool
+arguments. It never sends prompts, answers,
 repository names, branches or commits. It never reads or writes files, reads
 environment variables, starts a process, adds a data label or installs a service.
 It has no dependencies. OpenCode supplies its options: `endpoint` (the complete
@@ -42,7 +57,7 @@ person, and goes in the Authorization header, never the body or a log.
 Never put the company source/registration credential, gateway signing key,
 reporting-tool key or model-provider key in the plug-in options.
 
-There is one attempt per step, with a five-second timeout and no redirects or retry.
+There is one attempt per call, with a five-second timeout and no redirects or retry.
 The hook returns immediately, without waiting for a response.
 A successful response can carry the server's reporting reminder or steering
 text. The plug-in never rejects the tool or starts another model run for it.
@@ -72,7 +87,7 @@ empty cache, an unreachable download can delay OpenCode and leave the plug-in
 unloaded. That behavior belongs to OpenCode and is separate from the plug-in's
 call timeout.
 
-The server judges a report's form and answers a wrong one with what is missing. Before delivery the plug-in checks one thing, whatever the shape: every name and text in the command is a word of the compact report, a plain ID, a ticket named with its repository (`owner/repo#12`) in a ticket entry, a source name from SenpAI's own list, or repeats nothing of the local conversation and holds none of the reporting, native client and LiteLLM keys issued by Setup. Otherwise the call stays on the computer. The next step then says only that a report was kept, whether it was a start and which field was refused. OpenCode 2 can convert a text command to an object first. If the plug-in receives text, it stops the call and asks for an object. A legacy `events` list also stays on the computer: OpenCode is offered one tool that takes `c` only. The client drops an invalid operation name before sending a compact report. It checks report explanations against the local conversation. A match of 32 UTF-16 units, a complete shorter text (including one copied without surrounding whitespace), incomplete history or a comparison beyond the local limit triggers fixed wording for the main explanation. A sentence the model has not finished when its report starts is checked as far as it was written; a note put into the session is checked like an answer. The same check leaves an unverifiable category, written defect ID or label, bug-origin reason, evidence locator or an exposure that is no report word out of the report and sends the rest; the server asks for one the report needs. A UUID defect ID stays usable. Only fingerprints and a substitution count stay in memory. The count is available on `senpai.opencode.report_substitutions`.
+The server judges a report's form and answers a wrong one with what is missing. Before delivery the plug-in checks one thing, whatever the shape: every name and text in the command is a word of the compact report, a plain ID, a ticket named with its repository (`owner/repo#12`) in a ticket entry, a source name from SenpAI's own list, or repeats nothing of the local conversation and holds none of the reporting, native client and LiteLLM keys issued by Setup. Otherwise the call stays on the computer. The next step then says only that a report was kept, whether it was a start and which field was refused. OpenCode 2 can convert a text command to an object first. If the plug-in receives text, it stops the call and asks for an object. A legacy `events` list also stays on the computer: OpenCode is offered one tool that takes `c` only. The client drops an invalid operation name before sending a compact report. It checks report explanations against the local conversation. A match of 32 UTF-16 units, a complete shorter text (including one copied without surrounding whitespace), incomplete history or a comparison beyond the local limit triggers fixed wording for the main explanation. A sentence the model has not finished when its report starts is checked as far as it was written; a note put into the session is checked like an answer. The same check leaves an unverifiable category, written defect ID or label, bug-origin reason, evidence locator or an exposure that is no report word out of the report and sends the rest; the server asks for one the report needs. A helper's conversation is remembered and checked exactly as its lead's. A short name of lowercase words (a work name, category, defect ID or label, reason or evidence), a branch or tag name under `refs/` and a short destination name always pass: they have no spaces and no run of more than 20 (a branch: 24) letters and digits. When a bug repair cannot be stored without a field that would be left out, the report stays on the computer and the agent is told what to correct, in a form that always passes. Memory is fixed: at most 64 sessions of 8,192 fingerprints of 8 bytes; the session used longest ago is forgotten first, and a new helper counts as use of its lead. A UUID defect ID stays usable. Only fingerprints and a substitution count stay in memory. The count is available on `senpai.opencode.report_substitutions`.
 
 ## Windows rollout
 

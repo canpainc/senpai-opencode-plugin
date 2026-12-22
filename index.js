@@ -23,24 +23,52 @@ const plainId = /^(?:#[1-9]\d*|(?:repo:)?\d+|#?[A-Z][A-Z0-9_]*-[1-9]\d*|[0-9a-f]
 const ticketName = value => /^(?:#|(?:[\w.-]+\/)+[\w.-]+#)[1-9]\d{0,9}$/.test(value) && text(value, 300);
 const id = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const sourceName = new RegExp(`^(?:(?:source-|repo:)?${id}|source-${id}:${id}:site|issues)$`, 'i');
+// #4296: names an agent writes itself or was given: a defect or task name, a branch. They have no spaces and no run of
+// more than 20 (a branch: 24) letters and digits, so neither a sentence nor a key fits.
+const shortCode = value => /^[a-z0-9]{1,20}(?:[._-][a-z0-9]{1,20}){0,9}$/.test(value) && text(value, 100);
+const refName = value => /^refs\/(?:heads|tags|remotes)\/[A-Za-z0-9]{1,24}(?:[._\/+#-]{1,2}[A-Za-z0-9]{1,24})*$/.test(value) && text(value, 300);
+const note = value => shortCode(value) || plainId.test(value) || ticketName(value);
+const passes = {i: ticketName, ref_name: refName, destination_id: shortCode, k: shortCode,
+  defect_id: note, defect_label: note, origin_unknown_reason: note, evidence_locator: note};
+// What to correct, for the agent, by field.
+const wrong = {
+  w: 'w is not a work handle. Use the w this tool gave you.',
+  i: 'i is not a ticket name like #12, owner/repo#12 or ABC-12.',
+  ref_name: 'ref_name is not a branch or tag name like refs/heads/fix-login.',
+  destination_id: 'destination_id is not a short name like origin.',
+  defect_id: 'f.defect_id must be a short name in lowercase words, like login-blank-name.',
+  origin_unknown_reason: 'f.origin_unknown_reason repeats the conversation or cannot be checked here. Write it as lowercase words joined by hyphens, like history-not-available.',
+  evidence_locator: 'f.evidence_locator repeats the conversation or cannot be checked here. Name a pull request like owner/repo#12, a commit id, or lowercase words joined by hyphens.',
+  exposure: 'f.exposure is branch, shipped or unknown.',
+  'a field name': 'It has a field that is not part of the report. Send only the fields of the tool description.',
+  'a field': 'It has a field that is not part of the report. Send only the fields of the tool description.',
+};
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function reportPrivacy() {
+  // At most 64 sessions (a lead and its helpers) of 8192 fingerprints of 8 bytes each: 4 MB. The session used longest ago goes first.
   const seen = new Map();
   const attempts = new Map();
   let substitutions = 0;
   function* fingerprints(text, width) {
     for (let i = 0; i + width <= text.length; i++)
-      yield createHash('sha256').update(text.slice(i, i + width), 'utf16le').digest('base64');
+      yield createHash('sha256').update(text.slice(i, i + width), 'utf16le').digest().readUIntBE(0, 6);
   }
-  function begin(session, firstMessageID) {
+  function used(session) {
+    const state = seen.get(session);
+    if (state !== undefined) { seen.delete(session); seen.set(session, state); }
+    return state;
+  }
+  function begin(session, firstMessageID, parent) {
+    used(parent); // A lead waiting for its helpers is not the one used longest ago.
     if (!session || seen.has(session)) return;
-    if (seen.size >= 16) seen.delete(seen.keys().next().value);
-    seen.set(session, {hashes:new Set(), widths:new Set(), firstMessageID});
+    if (seen.size >= 64) seen.delete(seen.keys().next().value);
+    seen.set(session, {hashes:new Float64Array(), widths:new Set(), firstMessageID});
   }
   function remember(session, texts) {
-    const state = seen.get(session);
+    const state = used(session);
     if (!state) return;
+    const hashes = new Set(state.hashes);
     let remaining = 8192;
     for (const text of texts) {
       remaining -= typeof text === 'string' ? Math.max(1, text.length) : Infinity;
@@ -52,11 +80,12 @@ function reportPrivacy() {
         if (!width) continue;
         state.widths.add(width);
         for (const hash of fingerprints(sample, width)) {
-          state.hashes.add(hash);
-          if (state.hashes.size > 8192) { seen.set(session, null); return; }
+          hashes.add(hash);
+          if (hashes.size > 8192) { seen.set(session, null); return; }
         }
       }
     }
+    state.hashes = Float64Array.from(hashes);
   }
   async function rememberAnswers(context, event, first) {
     let texts;
@@ -78,12 +107,12 @@ function reportPrivacy() {
   function protect(session, tool, args, complete = true) {
     if (!reportTools.includes(tool)) return args;
     if (typeof args?.c === 'string') throw new Error('Send the command as an object to submit this report.');
-    const state = complete && seen.get(session);
+    const state = complete && used(session), hashes = new Set(state?.hashes);
     function unsafe(value) {
       if (typeof value !== 'string' || !value) return false;
       if (!text(value, Infinity) || !state || value.length * Math.max(1, state.widths.size) > 8192) return true;
       for (const width of state.widths)
-        for (const hash of fingerprints(value, width)) if (state.hashes.has(hash)) return true;
+        for (const hash of fingerprints(value, width)) if (hashes.has(hash)) return true;
       return false;
     }
     // #2356: the server judges a report's form and answers with the reason. The computer checks one thing,
@@ -92,7 +121,7 @@ function reportPrivacy() {
     function repeated(value, name, depth = 0) {
       if (typeof value === 'string')
         return reportWords.has(value) || plainId.test(value) || sourceName.test(value) ||
-          (name === 'i' && ticketName(value)) || !unsafe(value) ? null : name;
+          passes[name]?.(value) || !unsafe(value) ? null : name;
       if (value === null || typeof value !== 'object') return null;
       if (depth > 8) return name;
       for (const [key, item] of Object.entries(value)) {
@@ -109,14 +138,15 @@ function reportPrivacy() {
       if (typeof fix.defect_id === 'string' && !uuid(fix.defect_id)) prose.push('defect_id');
       const {o: name, ...rest} = body;
       let result = body;
-      if (name !== undefined && (!text(name, 100) || !/^[a-z0-9._-]+$/.test(name) || unsafe(name))) result = rest;
+      if (name !== undefined && (!text(name, 100) || !/^[a-z0-9._-]+$/.test(name) || (!shortCode(name) && unsafe(name)))) result = rest;
       // #3309: a note it cannot clear, or an exposure that is no report word, is left out like the name;
       // the server asks for it if the report needs it.
       // A live model also wrote these notes beside f (30 Nov): they are left out there the same way.
-      const left = from => key => (prose.includes(key) || (key === 'exposure' && !reportWords.has(from[key]))) && unsafe(from[key]);
+      const left = from => key => ((prose.includes(key) && !note(from[key])) ||
+        (key === 'exposure' && !reportWords.has(from[key]))) && unsafe(from[key]);
       if (Object.keys(fix).some(left(fix))) result = {...result, f:Object.fromEntries(Object.entries(fix).filter(([key]) => !left(fix)(key)))};
       if (Object.keys(result).some(left(body))) result = Object.fromEntries(Object.entries(result).filter(([key]) => !left(body)(key)));
-      if (unsafe(body.k)) result = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'k'));
+      if (!shortCode(body.k) && unsafe(body.k)) result = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'k'));
       if (unsafe(body.e)) {
         const target = typeof ticket === 'string' && ticketName(ticket) ? ' on '+ticket : '';
         result = {...result, e:verb+' work'+target+'.'};
@@ -130,12 +160,20 @@ function reportPrivacy() {
     const target = Array.isArray(c?.t) && c.t.length === 1 ? c.t[0] : null;
     const ticket = (!target?.k || target.k === 'w') && (!target?.r || target.r === 'w') ? target?.i : null;
     const next = c ? {...args, c:replace(c, c.p === 's' ? 'Started' : c.p === 'd' ? 'Finished' : 'Reported', ticket)} : args;
+    const keep = fields => { throw Object.assign(new Error('SenpAI kept this report on the computer. '+
+      fields.map(field => wrong[field] ?? field+' has a value the report does not know. Use the values of the tool description.').join(' ')),
+      {kept: (c?.p === 's' ? 'start ' : 'other ')+(reportWords.has(fields[0]) ? fields[0] : 'other')}); };
+    // #4296: without these the server refuses a bug repair and asks for what the agent did write: say here what is wrong with it.
+    if (record(c?.f) && c.f.kind === 'bug_repair' && ['s','d'].includes(c.p)) {
+      const origin = Array.isArray(c.t) && c.t.some(t => ['i','introduced_by'].includes(t?.r));
+      const lost = ['defect_id', ...(origin ? [] : ['origin_unknown_reason']), ...(c.p === 'd' ? ['evidence_locator','exposure'] : [])]
+        .filter(key => c.f[key] !== undefined && next.c.f[key] === undefined);
+      if (lost.length) keep(lost);
+    }
     // The name and the sentence were handled above; everything else is checked whatever its place.
     const found = repeated(c ? {...next, c:Object.fromEntries(Object.entries(next.c).filter(([key, item]) =>
       !(['o','e'].includes(key) && typeof item === 'string')))} : next, 'the report');
-    if (found) throw Object.assign(new Error('SenpAI kept this report on the computer. '+(found === 'i'
-      ? 'i is not a ticket name like #12, owner/repo#12 or ABC-12.' : 'Supply independent metadata for '+found+'.')),
-      {kept: (c?.p === 's' ? 'start ' : 'other ')+(reportWords.has(found) ? found : 'other')});
+    if (found) keep([found]);
     return next;
   }
   function before(event, check, run) {
@@ -145,7 +183,7 @@ function reportPrivacy() {
     // step tells SenpAI only that it tried, including after a temporary outage.
     // #4296: and, when this computer kept it, whether it was a start and the name of the field.
     if (report) {
-      if (!attempts.has(event.sessionID) && attempts.size >= 16) attempts.delete(attempts.keys().next().value);
+      if (!attempts.has(event.sessionID) && attempts.size >= 64) attempts.delete(attempts.keys().next().value);
       attempts.set(event.sessionID, {kept: attempts.get(event.sessionID)?.kept});
     }
     const pending = attempts.get(event.sessionID);
@@ -161,13 +199,15 @@ function reportPrivacy() {
   return {begin, remember, rememberAnswers, before, protect, kept: session => attempts.get(session)?.kept};
 }
 
+// The version in package.json: this one file reads no other.
+const version = '0.3.21';
 function post(options, body, onReply, phase, attempted, kept) {
   if (typeof options?.endpoint !== 'string' || !options.endpoint ||
       typeof options?.token !== 'string' || !options.token) return;
   try {
     return fetch(options.endpoint, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1',
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`, 'x-senpai-report-guard':'1', 'x-senpai-step-results':'1', 'x-senpai-addon-version':version,
         ...(phase && {'x-senpai-report-phase':phase}), ...(attempted && {'x-senpai-report-attempt':'1'}),
         ...(kept && {'x-senpai-report-kept':kept})},
       body: JSON.stringify(body),
@@ -191,7 +231,7 @@ function withStepId(tool, args, step) {
     ? {...args, step_id: step} : args;
 }
 
-function send(options, session, step, tool, args, deliver, turn, request, received) {
+function send(options, session, step, tool, args, deliver, turn, request, received, results) {
   if ([session, step, tool].some(value => typeof value !== 'string' || !value)) return;
   const body = {session_id: session, tool_call_id: step, tool_name: tool};
   if (typeof turn === 'string' && turn) body.turn_id = turn;
@@ -211,7 +251,9 @@ function send(options, session, step, tool, args, deliver, turn, request, receiv
   const phase = c?.p === 's' && Array.isArray(c.t)
     ? (c.t.some(t => t && (!t.k || t.k === 'w') && (!t.r || t.r === 'w')) ? 'ticket' : 'ticketless')
     : c?.p === 'd' ? 'done' : c?.p === 'a' ? 'activate' : undefined;
+  const result = reportTools.includes(tool) ? undefined : results.begin(session, step, tool);
   const reply = post(options, body, answer => {
+    result?.answer(answer);
     if (answer?.status === 'accepted') received?.();
     const hook = answer?.hookSpecificOutput;
     if (hook?.hookEventName !== 'PreToolUse') return;
@@ -224,9 +266,57 @@ function send(options, session, step, tool, args, deliver, turn, request, receiv
       void Promise.resolve(deliver(session, hook.additionalContext, notice)).catch(() => {});
     }
   }, phase, received && !reportTools.includes(tool), received?.kept);
+  if (result) void Promise.resolve(reply).then(result.settled);
   if (turn && reply) return reply.then(reason => { if (typeof reason === 'string') throw new Error(reason); });
 
 }
+
+// #4295: what a step returned, or why it failed. OpenCode tells it here as an event, after the step, so nothing
+// waits for it. It leaves the computer in a request of its own, once, and only when the answer to this very
+// step's start said the company keeps such text (`keep_result`). An older server never says so.
+// These tools return what a person or a model wrote: only how they ended and the size is sent.
+const wordsTools = new Set(['task', 'subagent', 'question', 'todowrite', 'todoread']);
+const resultLimit = 256 * 1024;
+function stepResults(options) {
+  const steps = new Map(), name = (session, step) => session + ' ' + step;
+  let lost = 0, sending = 0;
+  function deliver(key, step) {
+    if (!step.settled || !step.end) return;
+    steps.delete(key);
+    if (step.allowed === false) return;
+    if (!step.allowed || sending >= 8) { lost++; return; }
+    const missed = lost;
+    lost = 0; sending++;
+    fetch(options.endpoint + '/result', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
+      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${options.token}`},
+      body: JSON.stringify({...step.end, ...(missed && {lost: missed})}),
+    }).then(response => { void response.body?.cancel().catch(() => {}); return response.ok; }, () => false)
+      .then(ok => { sending--; if (!ok) lost += missed + 1; });
+  }
+  return {
+    begin(session, id, tool) {
+      const key = name(session, id), step = {tool, start: Date.now()};
+      if (steps.size >= 256 && !steps.has(key)) steps.delete(steps.keys().next().value);
+      steps.set(key, step);
+      return {answer: reply => { step.allowed = reply?.keep_result === true; }, settled: () => { step.settled = true; deliver(key, step); }};
+    },
+    // The model reads SenpAI's note under a result; the note is not what the tool returned.
+    note(session, id, text) { const step = steps.get(name(session, id)); if (step) step.note = text; },
+    end(session, id, outcome, text, exit, took) {
+      const key = name(session, id), step = steps.get(key);
+      if (!step || step.end || step.allowed === false) return void steps.delete(key);
+      if (step.note && typeof text === 'string' && text.endsWith(step.note)) text = text.slice(0, -step.note.length);
+      // Why a person refused a step is that person's words.
+      const bytes = typeof text === 'string' && outcome !== 'refused' ? Buffer.byteLength(text) : undefined;
+      step.end = {session_id: session, tool_call_id: id, tool_name: step.tool, outcome, bytes,
+        text: bytes && bytes <= resultLimit && !wordsTools.has(step.tool) ? text : undefined,
+        exit_code: Number.isInteger(exit) ? exit : undefined, duration_ms: Math.max(0, Math.round(took ?? Date.now() - step.start))};
+      deliver(key, step);
+    },
+  };
+}
+const refusedStep = /^The user (?:has specified a rule|rejected)/;
 
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function startAttempt(options, session, url, method) {
@@ -311,6 +401,7 @@ export default {
       notes.set(session, text);
       return notice && context.client.tui?.showToast({query: {directory: context.directory}, body: {title: 'SenpAI', message: notice, variant: 'info'}});
     };
+    const results = stepResults(options);
     const wrapped = new WeakSet();
     // #3434: OpenCode 1 does not say which request is the main loop's. The plug-in marks it in its own
     // header hook and takes the mark off again here, before the request leaves the computer.
@@ -350,7 +441,7 @@ export default {
       }}),
       event: async ({event}) => {
         const {info, part} = event.properties ?? {};
-        if (event.type === 'session.created' && !info?.parentID) privacy.begin(info?.id, info?.id);
+        if (event.type === 'session.created') privacy.begin(info?.id, info?.id, info?.parentID);
         if (event.type === 'message.part.updated' && part?.type === 'reasoning') privacy.remember(part.sessionID, [undefined]);
         if (event.type === 'message.part.updated' && part?.type === 'text' && typeof part.id === 'string') {
           if (part.time?.end) unfinished.delete(part.id);
@@ -369,6 +460,12 @@ export default {
         }
         if (event.type === 'message.part.updated' && part?.type === 'tool' && typeof part.callID === 'string')
           keep(started, part.callID, true);
+        if (event.type === 'message.part.updated' && part?.type === 'tool' && ['completed', 'error'].includes(part.state?.status)) {
+          const {status, output, error, metadata, time} = part.state;
+          const outcome = status === 'completed' ? (!Number.isInteger(metadata?.exit) && /User aborted the command\s*<\/shell_metadata>\s*(?:\[SenpAI note, not from the tool\] [^]*)?$/.test(output) ? 'cancelled' : 'succeeded')
+            : refusedStep.test(error) ? 'refused' : metadata?.interrupted === true || error === 'Tool execution aborted' ? 'cancelled' : 'failed';
+          results.end(part.sessionID, part.callID, outcome, status === 'completed' ? output : error, metadata?.exit, time?.end - time?.start || undefined);
+        }
         if (event.type === 'session.error') privacy.remember(event.properties.sessionID, [undefined]);
         // #3434: the same idle moment as OpenCode 2's hook below.
         if (event.type === 'session.idle' && typeof event.properties?.sessionID === 'string' && event.properties.sessionID)
@@ -386,7 +483,9 @@ export default {
         const note = notes.get(input?.sessionID);
         if (note === undefined || typeof output?.output !== 'string') return;
         notes.delete(input.sessionID);
-        output.output += `\n\n[SenpAI note, not from the tool] ${note}`;
+        const added = `\n\n[SenpAI note, not from the tool] ${note}`;
+        output.output += added;
+        results.note(input.sessionID, input.callID, added);
       },
       'tool.execute.before': (input, output) => privacy.before(input, async () => {
         // V1 can call a tool during text and can finish reasoning without the text hook.
@@ -407,7 +506,7 @@ export default {
         const args = withStepId(input.tool, privacy.protect(input.sessionID, input.tool, output?.args, complete), input.callID);
         if (args !== output?.args) Object.assign(output.args, args);
         return send(options, input.sessionID, input.callID, input.tool, args, deliver, turns.get(input.sessionID),
-          primary.get(input.sessionID),received);
+          primary.get(input.sessionID),received,results);
       }),
     };
   },
@@ -422,10 +521,10 @@ export default {
         // Before the new message is stored, an empty history identifies a new session even after late plug-in loading.
         try {
           const info = await context.session.get({sessionID});
-          if (info.id === sessionID && !info.parentID && !info.fork && !info.time?.busy && !info.time?.idle) {
+          if (info.id === sessionID && !info.fork && !info.time?.busy && !info.time?.idle) {
             const history = await context.session.context({sessionID});
             if (Array.isArray(history) && !history.length && turns.get(sessionID) === messageID)
-              privacy.begin(sessionID, messageID);
+              privacy.begin(sessionID, messageID, info.parentID);
           }
         } catch {} // An unavailable history keeps the fixed action.
       }
@@ -454,6 +553,16 @@ export default {
     // #2344: as on OpenCode 1, a note put into the session is answered by the model as if the user had asked,
     // and the run ends there. It waits and goes to the model with the session's next tool result.
     const notes = new Map();
+    const results = stepResults(context.options);
+    // Every step's end, also of one the person stopped, which has no after-step hook.
+    void (async () => {
+      for await (const {type, data} of context.event.subscribe()) {
+        if (type === 'session.tool.success') results.end(data.sessionID, data.id, 'succeeded',
+          (Array.isArray(data.content) ? data.content : []).filter(part => part?.type === 'text').map(part => part.text).join('\n'), data.metadata?.exit);
+        if (type === 'session.tool.failed') results.end(data.sessionID, data.id, data.error?.type === 'aborted' ? 'cancelled'
+          : data.error?.type === 'permission.rejected' || refusedStep.test(data.error?.message) ? 'refused' : 'failed', data.error?.message);
+      }
+    })().catch(() => {}); // An OpenCode without this stream sends no results.
     const deliver = (sessionID, text) => {
       if (notes.size >= 64 && !notes.has(sessionID)) notes.delete(notes.keys().next().value);
       notes.set(sessionID, text);
@@ -465,7 +574,9 @@ export default {
         ? event.result.content.findLast(part => part?.type === 'text' && typeof part.text === 'string') : undefined;
       if (!last) return;
       notes.delete(event.sessionID);
-      last.text += `\n\n[SenpAI note, not from the tool] ${note}`;
+      const added = `\n\n[SenpAI note, not from the tool] ${note}`;
+      last.text += added;
+      results.note(event.sessionID, event.id, added);
     });
     // #2344: through an OpenAI-compatible gateway OpenCode 2 sends no caching marks for Claude, so every call
     // pays the full input price. On a computer enrolled with LiteLLM, ask for Anthropic's marks on the Claude
@@ -491,7 +602,7 @@ export default {
         const args = withStepId(event.tool, privacy.protect(event.sessionID, event.tool, event.input, complete), event.id);
         if (args !== event.input) event.input = args;
         return send(context.options, event.sessionID, event.id, event.tool, args, deliver, turns.get(event.sessionID),
-          primary.get(event.sessionID),received);
+          primary.get(event.sessionID),received,results);
       }));
   },
 };
