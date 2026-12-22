@@ -23,24 +23,52 @@ const plainId = /^(?:#[1-9]\d*|(?:repo:)?\d+|#?[A-Z][A-Z0-9_]*-[1-9]\d*|[0-9a-f]
 const ticketName = value => /^(?:#|(?:[\w.-]+\/)+[\w.-]+#)[1-9]\d{0,9}$/.test(value) && text(value, 300);
 const id = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const sourceName = new RegExp(`^(?:(?:source-|repo:)?${id}|source-${id}:${id}:site|issues)$`, 'i');
+// #4296: names an agent writes itself or was given: a defect or task name, a branch. They have no spaces and no run of
+// more than 20 (a branch: 24) letters and digits, so neither a sentence nor a key fits.
+const shortCode = value => /^[a-z0-9]{1,20}(?:[._-][a-z0-9]{1,20}){0,9}$/.test(value) && text(value, 100);
+const refName = value => /^refs\/(?:heads|tags|remotes)\/[A-Za-z0-9]{1,24}(?:[._\/+#-]{1,2}[A-Za-z0-9]{1,24})*$/.test(value) && text(value, 300);
+const note = value => shortCode(value) || plainId.test(value) || ticketName(value);
+const passes = {i: ticketName, ref_name: refName, destination_id: shortCode, k: shortCode,
+  defect_id: note, defect_label: note, origin_unknown_reason: note, evidence_locator: note};
+// What to correct, for the agent, by field.
+const wrong = {
+  w: 'w is not a work handle. Use the w this tool gave you.',
+  i: 'i is not a ticket name like #12, owner/repo#12 or ABC-12.',
+  ref_name: 'ref_name is not a branch or tag name like refs/heads/fix-login.',
+  destination_id: 'destination_id is not a short name like origin.',
+  defect_id: 'f.defect_id must be a short name in lowercase words, like login-blank-name.',
+  origin_unknown_reason: 'f.origin_unknown_reason repeats the conversation or cannot be checked here. Write it as lowercase words joined by hyphens, like history-not-available.',
+  evidence_locator: 'f.evidence_locator repeats the conversation or cannot be checked here. Name a pull request like owner/repo#12, a commit id, or lowercase words joined by hyphens.',
+  exposure: 'f.exposure is branch, shipped or unknown.',
+  'a field name': 'It has a field that is not part of the report. Send only the fields of the tool description.',
+  'a field': 'It has a field that is not part of the report. Send only the fields of the tool description.',
+};
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 // R29: docs/attribution-rules.md#r29--gateway-request-cost-and-work
 function reportPrivacy() {
+  // At most 64 sessions (a lead and its helpers) of 8192 fingerprints of 8 bytes each: 4 MB. The session used longest ago goes first.
   const seen = new Map();
   const attempts = new Map();
   let substitutions = 0;
   function* fingerprints(text, width) {
     for (let i = 0; i + width <= text.length; i++)
-      yield createHash('sha256').update(text.slice(i, i + width), 'utf16le').digest('base64');
+      yield createHash('sha256').update(text.slice(i, i + width), 'utf16le').digest().readUIntBE(0, 6);
   }
-  function begin(session, firstMessageID) {
+  function used(session) {
+    const state = seen.get(session);
+    if (state !== undefined) { seen.delete(session); seen.set(session, state); }
+    return state;
+  }
+  function begin(session, firstMessageID, parent) {
+    used(parent); // A lead waiting for its helpers is not the one used longest ago.
     if (!session || seen.has(session)) return;
-    if (seen.size >= 16) seen.delete(seen.keys().next().value);
-    seen.set(session, {hashes:new Set(), widths:new Set(), firstMessageID});
+    if (seen.size >= 64) seen.delete(seen.keys().next().value);
+    seen.set(session, {hashes:new Float64Array(), widths:new Set(), firstMessageID});
   }
   function remember(session, texts) {
-    const state = seen.get(session);
+    const state = used(session);
     if (!state) return;
+    const hashes = new Set(state.hashes);
     let remaining = 8192;
     for (const text of texts) {
       remaining -= typeof text === 'string' ? Math.max(1, text.length) : Infinity;
@@ -52,11 +80,12 @@ function reportPrivacy() {
         if (!width) continue;
         state.widths.add(width);
         for (const hash of fingerprints(sample, width)) {
-          state.hashes.add(hash);
-          if (state.hashes.size > 8192) { seen.set(session, null); return; }
+          hashes.add(hash);
+          if (hashes.size > 8192) { seen.set(session, null); return; }
         }
       }
     }
+    state.hashes = Float64Array.from(hashes);
   }
   async function rememberAnswers(context, event, first) {
     let texts;
@@ -78,12 +107,12 @@ function reportPrivacy() {
   function protect(session, tool, args, complete = true) {
     if (!reportTools.includes(tool)) return args;
     if (typeof args?.c === 'string') throw new Error('Send the command as an object to submit this report.');
-    const state = complete && seen.get(session);
+    const state = complete && used(session), hashes = new Set(state?.hashes);
     function unsafe(value) {
       if (typeof value !== 'string' || !value) return false;
       if (!text(value, Infinity) || !state || value.length * Math.max(1, state.widths.size) > 8192) return true;
       for (const width of state.widths)
-        for (const hash of fingerprints(value, width)) if (state.hashes.has(hash)) return true;
+        for (const hash of fingerprints(value, width)) if (hashes.has(hash)) return true;
       return false;
     }
     // #2356: the server judges a report's form and answers with the reason. The computer checks one thing,
@@ -92,7 +121,7 @@ function reportPrivacy() {
     function repeated(value, name, depth = 0) {
       if (typeof value === 'string')
         return reportWords.has(value) || plainId.test(value) || sourceName.test(value) ||
-          (name === 'i' && ticketName(value)) || !unsafe(value) ? null : name;
+          passes[name]?.(value) || !unsafe(value) ? null : name;
       if (value === null || typeof value !== 'object') return null;
       if (depth > 8) return name;
       for (const [key, item] of Object.entries(value)) {
@@ -109,14 +138,15 @@ function reportPrivacy() {
       if (typeof fix.defect_id === 'string' && !uuid(fix.defect_id)) prose.push('defect_id');
       const {o: name, ...rest} = body;
       let result = body;
-      if (name !== undefined && (!text(name, 100) || !/^[a-z0-9._-]+$/.test(name) || unsafe(name))) result = rest;
+      if (name !== undefined && (!text(name, 100) || !/^[a-z0-9._-]+$/.test(name) || (!shortCode(name) && unsafe(name)))) result = rest;
       // #3309: a note it cannot clear, or an exposure that is no report word, is left out like the name;
       // the server asks for it if the report needs it.
       // A live model also wrote these notes beside f (30 Nov): they are left out there the same way.
-      const left = from => key => (prose.includes(key) || (key === 'exposure' && !reportWords.has(from[key]))) && unsafe(from[key]);
+      const left = from => key => ((prose.includes(key) && !note(from[key])) ||
+        (key === 'exposure' && !reportWords.has(from[key]))) && unsafe(from[key]);
       if (Object.keys(fix).some(left(fix))) result = {...result, f:Object.fromEntries(Object.entries(fix).filter(([key]) => !left(fix)(key)))};
       if (Object.keys(result).some(left(body))) result = Object.fromEntries(Object.entries(result).filter(([key]) => !left(body)(key)));
-      if (unsafe(body.k)) result = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'k'));
+      if (!shortCode(body.k) && unsafe(body.k)) result = Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'k'));
       if (unsafe(body.e)) {
         const target = typeof ticket === 'string' && ticketName(ticket) ? ' on '+ticket : '';
         result = {...result, e:verb+' work'+target+'.'};
@@ -130,12 +160,20 @@ function reportPrivacy() {
     const target = Array.isArray(c?.t) && c.t.length === 1 ? c.t[0] : null;
     const ticket = (!target?.k || target.k === 'w') && (!target?.r || target.r === 'w') ? target?.i : null;
     const next = c ? {...args, c:replace(c, c.p === 's' ? 'Started' : c.p === 'd' ? 'Finished' : 'Reported', ticket)} : args;
+    const keep = fields => { throw Object.assign(new Error('SenpAI kept this report on the computer. '+
+      fields.map(field => wrong[field] ?? field+' has a value the report does not know. Use the values of the tool description.').join(' ')),
+      {kept: (c?.p === 's' ? 'start ' : 'other ')+(reportWords.has(fields[0]) ? fields[0] : 'other')}); };
+    // #4296: without these the server refuses a bug repair and asks for what the agent did write: say here what is wrong with it.
+    if (record(c?.f) && c.f.kind === 'bug_repair' && ['s','d'].includes(c.p)) {
+      const origin = Array.isArray(c.t) && c.t.some(t => ['i','introduced_by'].includes(t?.r));
+      const lost = ['defect_id', ...(origin ? [] : ['origin_unknown_reason']), ...(c.p === 'd' ? ['evidence_locator','exposure'] : [])]
+        .filter(key => c.f[key] !== undefined && next.c.f[key] === undefined);
+      if (lost.length) keep(lost);
+    }
     // The name and the sentence were handled above; everything else is checked whatever its place.
     const found = repeated(c ? {...next, c:Object.fromEntries(Object.entries(next.c).filter(([key, item]) =>
       !(['o','e'].includes(key) && typeof item === 'string')))} : next, 'the report');
-    if (found) throw Object.assign(new Error('SenpAI kept this report on the computer. '+(found === 'i'
-      ? 'i is not a ticket name like #12, owner/repo#12 or ABC-12.' : 'Supply independent metadata for '+found+'.')),
-      {kept: (c?.p === 's' ? 'start ' : 'other ')+(reportWords.has(found) ? found : 'other')});
+    if (found) keep([found]);
     return next;
   }
   function before(event, check, run) {
@@ -145,7 +183,7 @@ function reportPrivacy() {
     // step tells SenpAI only that it tried, including after a temporary outage.
     // #4296: and, when this computer kept it, whether it was a start and the name of the field.
     if (report) {
-      if (!attempts.has(event.sessionID) && attempts.size >= 16) attempts.delete(attempts.keys().next().value);
+      if (!attempts.has(event.sessionID) && attempts.size >= 64) attempts.delete(attempts.keys().next().value);
       attempts.set(event.sessionID, {kept: attempts.get(event.sessionID)?.kept});
     }
     const pending = attempts.get(event.sessionID);
@@ -350,7 +388,7 @@ export default {
       }}),
       event: async ({event}) => {
         const {info, part} = event.properties ?? {};
-        if (event.type === 'session.created' && !info?.parentID) privacy.begin(info?.id, info?.id);
+        if (event.type === 'session.created') privacy.begin(info?.id, info?.id, info?.parentID);
         if (event.type === 'message.part.updated' && part?.type === 'reasoning') privacy.remember(part.sessionID, [undefined]);
         if (event.type === 'message.part.updated' && part?.type === 'text' && typeof part.id === 'string') {
           if (part.time?.end) unfinished.delete(part.id);
@@ -422,10 +460,10 @@ export default {
         // Before the new message is stored, an empty history identifies a new session even after late plug-in loading.
         try {
           const info = await context.session.get({sessionID});
-          if (info.id === sessionID && !info.parentID && !info.fork && !info.time?.busy && !info.time?.idle) {
+          if (info.id === sessionID && !info.fork && !info.time?.busy && !info.time?.idle) {
             const history = await context.session.context({sessionID});
             if (Array.isArray(history) && !history.length && turns.get(sessionID) === messageID)
-              privacy.begin(sessionID, messageID);
+              privacy.begin(sessionID, messageID, info.parentID);
           }
         } catch {} // An unavailable history keeps the fixed action.
       }
